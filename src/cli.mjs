@@ -93,7 +93,18 @@ function parseCliArgs(argv) {
       if (eq !== -1) {
         const key = body.slice(0, eq);
         const val = body.slice(eq + 1);
-        flags[key] = val;
+        if (BOOLEAN_FLAGS.has(key)) {
+          const norm = val.trim().toLowerCase();
+          if (norm === 'true' || norm === '1') {
+            flags[key] = true;
+          } else if (norm === 'false' || norm === '0') {
+            flags[key] = false;
+          } else {
+            throw createCliError(`Invalid boolean value for --${key}: ${val}`, 'INVALID_ARGS');
+          }
+        } else {
+          flags[key] = val;
+        }
       } else if (BOOLEAN_FLAGS.has(body)) {
         flags[body] = true;
       } else {
@@ -345,6 +356,9 @@ async function runMessages(flags) {
 
 async function runSend(flags) {
   const roomId = requireFlag(flags, 'room');
+  if (flags['text-file'] !== undefined && flags.text !== undefined) {
+    throw createCliError('Cannot specify both --text and --text-file', 'INVALID_ARGS');
+  }
   let text;
   if (flags['text-file'] !== undefined) {
     const filePath = requireFlag(flags, 'text-file');
@@ -353,13 +367,12 @@ async function runSend(flags) {
     text = requireFlag(flags, 'text');
   }
 
+  const timeoutMs = flags.wait ? (parseTimeoutMs(flags.timeout) ?? 60000) : null;
   const sent = await sendMessage(roomId, text, { account: flags.account });
   if (!flags.wait) {
     writeJson(sent);
     return;
   }
-
-  const timeoutMs = parseTimeoutMs(flags.timeout) ?? 60000;
   const replies = await waitForDotMessages(roomId, sent.created_at, {
     timeoutMs,
     account: flags.account,
@@ -492,6 +505,10 @@ async function main() {
     return;
   }
 
+  if (flags.account !== undefined && !String(flags.account).trim()) {
+    throw createCliError('Invalid --account: value cannot be empty', 'INVALID_ARGS');
+  }
+
   switch (command) {
     case 'auth':
       await runAuth(rest, flags);
@@ -543,6 +560,11 @@ if (isMain) {
     }
     if (err?.conflicts !== undefined) {
       payload.conflicts = err.conflicts;
+    }
+    if (err?.partial_manifest_path !== undefined) {
+      payload.partial_manifest_path = err.partial_manifest_path;
+      payload.dispatched_task_ids = err.dispatched_task_ids;
+      payload.unsent_task_ids = err.unsent_task_ids;
     }
     process.stderr.write(`${JSON.stringify(payload)}\n`);
     process.exitCode = err?.code === 'TIMEOUT' ? 124 : 1;

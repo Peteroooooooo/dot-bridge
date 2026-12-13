@@ -80,12 +80,17 @@ export async function apiFetch(path, opts = {}) {
 
   let res = await send(false);
   if (res.status === 401) {
+    res.body?.cancel?.().catch(() => {});
     res = await send(true);
   }
 
   if (!res.ok) {
     const raw = await res.text().catch(() => '');
-    const snippet = raw.slice(0, 300);
+    const snippet = raw
+      .replace(/\bBearer\s+\S+/gi, 'Bearer [REDACTED]')
+      .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g, '[REDACTED_JWT]')
+      .replace(/\b(?:cookie|set-cookie)\s*[:=]\s*[^\r\n;]+/gi, '[REDACTED_COOKIE]')
+      .slice(0, 300);
     const err = new Error(`ChatGPT API ${res.status} on ${path}${snippet ? `: ${snippet}` : ''}`);
     err.status = res.status;
     if (res.status === 401) err.code = 'AUTH_EXPIRED';
@@ -166,7 +171,7 @@ export async function getMessages(roomId, limit = 32, opts = {}) {
 
 export async function sendMessage(roomId, text, opts = {}) {
   const requestId = opts.request_id ?? randomUUID();
-  const timezoneOffsetMin = opts.timezone_offset_min ?? -480;
+  const timezoneOffsetMin = opts.timezone_offset_min ?? new Date().getTimezoneOffset();
   const data = await apiFetch(
     `/backend-api/messaging/rooms/${encodeURIComponent(roomId)}/messages`,
     {
@@ -207,7 +212,25 @@ export async function waitForDotMessages(
   const deadline = Date.now() + timeoutMs;
 
   const fetchMatching = async () => {
-    const messages = await getMessages(roomId, 16, { account, authFile });
+    const remaining = deadline - new Date().getTime();
+    if (remaining <= 0) {
+      const err = new Error(`Timed out after ${timeoutMs}ms waiting for Dot messages in room ${roomId}`);
+      err.code = 'TIMEOUT';
+      throw err;
+    }
+    const timeoutSig = AbortSignal.timeout(remaining);
+    const reqSignal = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
+    let messages;
+    try {
+      messages = await getMessages(roomId, 16, { account, authFile, signal: reqSignal });
+    } catch (err) {
+      if (timeoutSig.aborted && !signal?.aborted) {
+        const timeoutErr = new Error(`Timed out after ${timeoutMs}ms waiting for Dot messages in room ${roomId}`);
+        timeoutErr.code = 'TIMEOUT';
+        throw timeoutErr;
+      }
+      throw err;
+    }
     return messages.filter((m) => m.is_dot && isAfterTimestamp(m.created_at, afterIso));
   };
 

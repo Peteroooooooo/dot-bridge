@@ -417,6 +417,37 @@ export async function dispatchBatch({
   validateDisjointWriteScopes(spec.tasks, { cwd: resolvedCwd });
 
   const batchPaths = getBatchPaths(resolvedCwd, batchId);
+  try {
+    const existingRaw = await fsp.readFile(batchPaths.manifestFile, 'utf8');
+    const existingManifest = JSON.parse(existingRaw);
+    if (existingManifest?.dry_run !== true) {
+      const err = new Error(
+        `Batch "${batchId}" already exists. Use a new batch_id to avoid consuming stale receipts.`,
+      );
+      err.code = 'BATCH_ALREADY_EXISTS';
+      throw err;
+    }
+  } catch (err) {
+    if (err?.code === 'BATCH_ALREADY_EXISTS') throw err;
+    if (err?.code !== 'ENOENT') {
+      const wrapped = new Error(`Batch "${batchId}" already has an unreadable manifest.`);
+      wrapped.code = 'BATCH_ALREADY_EXISTS';
+      throw wrapped;
+    }
+  }
+  try {
+    const existingResults = await fsp.readdir(batchPaths.resultsDir);
+    if (existingResults.some((f) => f.toLowerCase().endsWith('.json'))) {
+      const err = new Error(
+        `Batch "${batchId}" already has receipt files in ${batchPaths.resultsDir}. Use a new batch_id.`,
+      );
+      err.code = 'BATCH_ALREADY_EXISTS';
+      throw err;
+    }
+  } catch (err) {
+    if (err?.code === 'BATCH_ALREADY_EXISTS') throw err;
+    if (err?.code !== 'ENOENT') throw err;
+  }
   await fsp.mkdir(batchPaths.tasksDir, { recursive: true });
   await fsp.mkdir(batchPaths.resultsDir, { recursive: true });
   await ensureGitignoreHasBridge(resolvedCwd);
@@ -461,16 +492,104 @@ export async function dispatchBatch({
     return { accountName, tasks };
   });
 
-  while (pendingQueue.length > 0) {
-    const { accountName, tasks } = pendingQueue.shift();
-    if (!Array.isArray(tasks) || tasks.length === 0) continue;
+  const normalizeDispatchWaves = () => {
+    const dispatchesByAccount = new Map();
+    for (const d of dispatches) {
+      let list = dispatchesByAccount.get(d.account);
+      if (!list) {
+        list = [];
+        dispatchesByAccount.set(d.account, list);
+      }
+      list.push(d);
+    }
+    for (const list of dispatchesByAccount.values()) {
+      const count = list.length;
+      for (let i = 0; i < count; i++) {
+        list[i].wave_index = i + 1;
+        list[i].wave_count = count;
+      }
+    }
+  };
 
-    const state = stateByName.get(accountName);
-    const targetRoomId = roomId || state?.roomId || null;
-    const waveSize = computeWaveSize(state);
-    const waves = chunkIntoWaves(tasks, waveSize);
+  const buildManifest = (extra = {}) => {
+    const dispatchedSet = extra.partial
+      ? new Set(dispatches.flatMap((d) => d.task_ids))
+      : null;
+    const manifestTasks = dispatchedSet
+      ? enrichedTasks.filter((t) => dispatchedSet.has(t.task_id))
+      : enrichedTasks;
+    return {
+      batch_id: batchId,
+      created_at: new Date().toISOString(),
+      model_hint: modelHint,
+      cwd: resolvedCwd,
+      dry_run: Boolean(dryRun),
+      ...extra,
+      accounts: dispatches.map((d) => ({
+        account: d.account,
+        room_id: d.room_id,
+        wave_index: d.wave_index,
+        wave_count: d.wave_count,
+        task_ids: d.task_ids,
+        message_id: d.message_id,
+        created_at: d.created_at,
+      })),
+      tasks: manifestTasks.map((t) => ({
+        task_id: t.task_id,
+        title: t.title ?? null,
+        write_scope: Array.isArray(t.write_scope)
+          ? t.write_scope
+          : t.write_scope
+            ? [t.write_scope]
+            : [],
+        task_file: t.task_file,
+        receipt_file: t.receipt_file,
+      })),
+    };
+  };
 
-    if (dryRun) {
+  try {
+    while (pendingQueue.length > 0) {
+      const { accountName, tasks } = pendingQueue.shift();
+      if (!Array.isArray(tasks) || tasks.length === 0) continue;
+
+      const state = stateByName.get(accountName);
+      const targetRoomId = roomId || state?.roomId || null;
+      const waveSize = computeWaveSize(state);
+      const waves = chunkIntoWaves(tasks, waveSize);
+
+      if (dryRun) {
+        for (let w = 0; w < waves.length; w++) {
+          const waveTasks = waves[w];
+          const prompt = buildBatchDispatchPrompt({
+            batchId,
+            modelHint,
+            tasks: waveTasks,
+            waveIndex: w + 1,
+            waveCount: waves.length,
+          });
+          dispatches.push({
+            account: accountName,
+            room_id: targetRoomId,
+            wave_index: w + 1,
+            wave_count: waves.length,
+            task_ids: waveTasks.map((t) => t.task_id),
+            message_id: null,
+            created_at: null,
+            prompt,
+          });
+        }
+        continue;
+      }
+
+      if (!targetRoomId) {
+        const err = new Error(
+          `No room_id configured for account "${accountName}". Pass --room or configure roomId on the account.`,
+        );
+        err.code = 'MISSING_ROOM_ID';
+        throw err;
+      }
+
       for (let w = 0; w < waves.length; w++) {
         const waveTasks = waves[w];
         const prompt = buildBatchDispatchPrompt({
@@ -480,138 +599,88 @@ export async function dispatchBatch({
           waveIndex: w + 1,
           waveCount: waves.length,
         });
-        dispatches.push({
-          account: accountName,
-          room_id: targetRoomId,
-          wave_index: w + 1,
-          wave_count: waves.length,
-          task_ids: waveTasks.map((t) => t.task_id),
-          message_id: null,
-          created_at: null,
-          prompt,
-        });
-      }
-      continue;
-    }
 
-    if (!targetRoomId) {
-      const err = new Error(
-        `No room_id configured for account "${accountName}". Pass --room or configure roomId on the account.`,
-      );
-      err.code = 'MISSING_ROOM_ID';
-      throw err;
-    }
-
-    for (let w = 0; w < waves.length; w++) {
-      const waveTasks = waves[w];
-      const prompt = buildBatchDispatchPrompt({
-        batchId,
-        modelHint,
-        tasks: waveTasks,
-        waveIndex: w + 1,
-        waveCount: waves.length,
-      });
-
-      try {
-        const sent = await sendFn(targetRoomId, prompt, { account: accountName, authFile });
-        dispatches.push({
-          account: accountName,
-          room_id: targetRoomId,
-          wave_index: w + 1,
-          wave_count: waves.length,
-          task_ids: waveTasks.map((t) => t.task_id),
-          message_id: sent?.id ?? null,
-          created_at: sent?.created_at ?? new Date().toISOString(),
-        });
-      } catch (err) {
-        if (
-          err?.status === 429 ||
-          err?.code === 'RATE_LIMITED' ||
-          err?.status === 401 ||
-          err?.code === 'AUTH_EXPIRED'
-        ) {
-          const remainingTasks = waves.slice(w).flat();
-          if (state) {
-            state.inFlight = Math.max(0, (state.inFlight ?? 0) - remainingTasks.length);
-          }
-          const durationMs =
-            err?.status === 429 || err?.code === 'RATE_LIMITED'
-              ? (err.retryAfterMs ?? 60000)
-              : 300000;
-          const reason = err?.code || `http_${err?.status}`;
-          markCooldown(accountName, durationMs, reason, {
-            authFile,
-            accountStates,
+        try {
+          const sent = await sendFn(targetRoomId, prompt, { account: accountName, authFile });
+          dispatches.push({
+            account: accountName,
+            room_id: targetRoomId,
+            wave_index: w + 1,
+            wave_count: waves.length,
+            task_ids: waveTasks.map((t) => t.task_id),
+            message_id: sent?.id ?? null,
+            created_at: sent?.created_at ?? new Date().toISOString(),
           });
+        } catch (err) {
+          if (
+            err?.status === 429 ||
+            err?.code === 'RATE_LIMITED' ||
+            err?.status === 401 ||
+            err?.code === 'AUTH_EXPIRED'
+          ) {
+            const remainingTasks = waves.slice(w).flat();
+            if (state) {
+              state.inFlight = Math.max(0, (state.inFlight ?? 0) - remainingTasks.length);
+            }
+            const durationMs =
+              err?.status === 429 || err?.code === 'RATE_LIMITED'
+                ? (err.retryAfterMs ?? 60000)
+                : 300000;
+            const reason = err?.code || `http_${err?.status}`;
+            markCooldown(accountName, durationMs, reason, {
+              authFile,
+              accountStates,
+            });
 
-          const unpinnedTasks = remainingTasks.map((t) => ({ ...t, account: undefined }));
-          const reassigned = selectAccountsForTasks(unpinnedTasks, accountStates);
-          for (const [nextAccount, nextTasks] of reassigned.entries()) {
-            const nextState = stateByName.get(nextAccount);
-            if (nextState) {
-              nextState.inFlight = (nextState.inFlight ?? 0) + nextTasks.length;
+            const unpinnedTasks = remainingTasks.map((t) => ({ ...t, account: undefined }));
+            const reassigned = selectAccountsForTasks(unpinnedTasks, accountStates);
+            for (const [nextAccount, nextTasks] of reassigned.entries()) {
+              const nextState = stateByName.get(nextAccount);
+              if (nextState) {
+                nextState.inFlight = (nextState.inFlight ?? 0) + nextTasks.length;
+              }
+              const existingPending = pendingQueue.find((item) => item.accountName === nextAccount);
+              if (existingPending) {
+                existingPending.tasks.push(...nextTasks);
+              } else {
+                pendingQueue.push({ accountName: nextAccount, tasks: nextTasks });
+              }
             }
-            const existingPending = pendingQueue.find((item) => item.accountName === nextAccount);
-            if (existingPending) {
-              existingPending.tasks.push(...nextTasks);
-            } else {
-              pendingQueue.push({ accountName: nextAccount, tasks: nextTasks });
-            }
+            break;
           }
-          break;
+          throw err;
         }
-        throw err;
       }
     }
-  }
-
-  // Normalize per-account wave_index (1-based) and wave_count across all delivered dispatches.
-  const dispatchesByAccount = new Map();
-  for (const d of dispatches) {
-    let list = dispatchesByAccount.get(d.account);
-    if (!list) {
-      list = [];
-      dispatchesByAccount.set(d.account, list);
+  } catch (dispatchErr) {
+    if (!dryRun && dispatches.length > 0) {
+      normalizeDispatchWaves();
+      const dispatchedTaskIds = dispatches.flatMap((d) => d.task_ids);
+      const dispatchedSet = new Set(dispatchedTaskIds);
+      const unsentTaskIds = enrichedTasks
+        .map((t) => t.task_id)
+        .filter((id) => !dispatchedSet.has(id));
+      const partialManifest = buildManifest({
+        partial: true,
+        unsent_task_ids: unsentTaskIds,
+        dispatch_error: dispatchErr?.message ?? String(dispatchErr),
+      });
+      await fsp.writeFile(
+        batchPaths.manifestFile,
+        `${JSON.stringify(partialManifest, null, 2)}\n`,
+        'utf8',
+      );
+      if (dispatchErr && typeof dispatchErr === 'object') {
+        dispatchErr.partial_manifest_path = batchPaths.manifestFile;
+        dispatchErr.dispatched_task_ids = dispatchedTaskIds;
+        dispatchErr.unsent_task_ids = unsentTaskIds;
+      }
     }
-    list.push(d);
-  }
-  for (const list of dispatchesByAccount.values()) {
-    const count = list.length;
-    for (let i = 0; i < count; i++) {
-      list[i].wave_index = i + 1;
-      list[i].wave_count = count;
-    }
+    throw dispatchErr;
   }
 
-  const createdAt = new Date().toISOString();
-  const manifest = {
-    batch_id: batchId,
-    created_at: createdAt,
-    model_hint: modelHint,
-    cwd: resolvedCwd,
-    dry_run: Boolean(dryRun),
-    accounts: dispatches.map((d) => ({
-      account: d.account,
-      room_id: d.room_id,
-      wave_index: d.wave_index,
-      wave_count: d.wave_count,
-      task_ids: d.task_ids,
-      message_id: d.message_id,
-      created_at: d.created_at,
-    })),
-    tasks: enrichedTasks.map((t) => ({
-      task_id: t.task_id,
-      title: t.title ?? null,
-      write_scope: Array.isArray(t.write_scope)
-        ? t.write_scope
-        : t.write_scope
-          ? [t.write_scope]
-          : [],
-      task_file: t.task_file,
-      receipt_file: t.receipt_file,
-    })),
-  };
-
+  normalizeDispatchWaves();
+  const manifest = buildManifest();
   await fsp.writeFile(batchPaths.manifestFile, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 
   return {
@@ -648,6 +717,7 @@ function groupManifestAccounts(manifestAccounts) {
     group.waves.push({
       wave_index: acc.wave_index ?? group.waves.length + 1,
       task_ids: waveTaskIds,
+      message_id: acc.message_id ?? null,
       created_at: acc.created_at ?? null,
     });
     for (const id of waveTaskIds) {
@@ -693,6 +763,12 @@ export async function watchBatch({
 
   const expectedTaskIds = (manifest.tasks ?? []).map((t) => t.task_id);
   const total = expectedTaskIds.length;
+  const partialMeta = manifest.partial
+    ? {
+        partial: true,
+        unsent_task_ids: Array.isArray(manifest.unsent_task_ids) ? manifest.unsent_task_ids : [],
+      }
+    : {};
   await fsp.mkdir(batchPaths.resultsDir, { recursive: true });
 
   const canonicalByFileLower = new Map();
@@ -707,6 +783,7 @@ export async function watchBatch({
       batch_id: safeBatchId,
       total: 0,
       completed: 0,
+      ...partialMeta,
       results,
     };
   }
@@ -794,6 +871,7 @@ export async function watchBatch({
                 batch_id: safeBatchId,
                 total,
                 completed,
+                ...partialMeta,
                 results,
               });
             }
@@ -827,12 +905,70 @@ export async function watchBatch({
         await Promise.all(checks);
       };
 
-      const hasPendingZeroReceiptWave = (group) =>
-        group.waves.some(
+      const getPendingZeroReceiptWaves = (group) =>
+        group.waves.filter(
           (w) =>
             w.task_ids.length > 0 &&
             w.task_ids.every((id) => !Object.hasOwn(results, id)),
         );
+
+      const getEarliestPendingCreatedAt = (group, pendingWaves) => {
+        let earliest = null;
+        for (const w of pendingWaves) {
+          if (w.created_at && (!earliest || isAfterIso(earliest, w.created_at))) {
+            earliest = w.created_at;
+          }
+        }
+        return earliest ?? group.earliestCreatedAt;
+      };
+
+      const matchRefusalPendingWaves = (ordered, idx, text, pendingWaves) => {
+        const mentionedBatch = text.match(/\bbatch(?:[_ -]?id)?\s*[:=]\s*([A-Za-z0-9._-]+)/i);
+        if (mentionedBatch && mentionedBatch[1] !== safeBatchId) {
+          return [];
+        }
+        const waveByMsgId = new Map();
+        for (const w of pendingWaves) {
+          if (w.message_id) waveByMsgId.set(w.message_id, w);
+        }
+        let precedingUserMsg = null;
+        for (let i = idx - 1; i >= 0; i--) {
+          if (!isFromDotMessage(ordered[i])) {
+            precedingUserMsg = ordered[i];
+            break;
+          }
+        }
+        const prevId = precedingUserMsg ? precedingUserMsg['id'] : null;
+        if (text.includes(safeBatchId)) {
+          const byTask = pendingWaves.filter((w) =>
+            w.task_ids.some((id) => text.includes(id)),
+          );
+          if (byTask.length > 0) return byTask;
+          if (prevId && waveByMsgId.has(prevId)) {
+            return [waveByMsgId.get(prevId)];
+          }
+          return pendingWaves;
+        }
+        if (precedingUserMsg) {
+          if (prevId && waveByMsgId.has(prevId)) {
+            return [waveByMsgId.get(prevId)];
+          }
+          const prevText = extractMessageText(precedingUserMsg);
+          if (prevText.includes(safeBatchId)) {
+            const byTask = pendingWaves.filter((w) =>
+              w.task_ids.some((id) => prevText.includes(id) || text.includes(id)),
+            );
+            return byTask.length > 0 ? byTask : pendingWaves;
+          }
+          // Preceding user message belongs to another batch/wave in the same room.
+          return [];
+        }
+        const byTask = pendingWaves.filter((w) =>
+          w.task_ids.some((id) => text.includes(id)),
+        );
+        if (byTask.length > 0) return byTask;
+        return ordered.every(isFromDotMessage) ? pendingWaves : [];
+      };
 
       const checkChatRefusals = async () => {
         if (settled || timedOut || chatCheckInFlight) return;
@@ -846,7 +982,8 @@ export async function watchBatch({
             if (settled || timedOut) return;
             const groupMissing = group.taskIds.filter((id) => !Object.hasOwn(results, id));
             if (groupMissing.length === 0) continue;
-            if (!hasPendingZeroReceiptWave(group)) continue;
+            const pendingWaves = getPendingZeroReceiptWaves(group);
+            if (pendingWaves.length === 0) continue;
 
             let msgs;
             try {
@@ -862,24 +999,34 @@ export async function watchBatch({
             if (settled || timedOut) return;
 
             const list = Array.isArray(msgs) ? msgs : [];
-            for (const m of list) {
+            const ordered = [...list].sort((a, b) => {
+              const ta = Date.parse(a?.created_at ?? '') || 0;
+              const tb = Date.parse(b?.created_at ?? '') || 0;
+              return ta - tb;
+            });
+            const floorCreatedAt = getEarliestPendingCreatedAt(group, pendingWaves);
+
+            for (let i = 0; i < ordered.length; i++) {
+              const m = ordered[i];
               if (!isFromDotMessage(m)) continue;
-              if (!isAfterIso(m.created_at, group.earliestCreatedAt)) continue;
+              if (!isAfterIso(m.created_at, floorCreatedAt)) continue;
               const text = extractMessageText(m);
               if (!text || isPositiveAckMessage(text)) continue;
-              if (REFUSAL_RE.test(text)) {
-                candidateRefusals.push({
-                  group,
-                  entry: {
-                    account: group.account,
-                    room_id: group.room_id,
-                    message_id: m.id ?? null,
-                    created_at: m.created_at ?? null,
-                    text: text.slice(0, 500),
-                  },
-                });
-                break;
-              }
+              if (!REFUSAL_RE.test(text)) continue;
+              const matchedWaves = matchRefusalPendingWaves(ordered, i, text, pendingWaves);
+              if (matchedWaves.length === 0) continue;
+              candidateRefusals.push({
+                group,
+                matchedWaves,
+                entry: {
+                  account: group.account,
+                  room_id: group.room_id,
+                  message_id: m['id'] ?? null,
+                  created_at: m.created_at ?? null,
+                  text: text.slice(0, 500),
+                },
+              });
+              break;
             }
           }
 
@@ -889,12 +1036,19 @@ export async function watchBatch({
           await scanDir();
           if (settled || timedOut) return;
 
-          const activeRefusals = candidateRefusals
-            .filter(({ group }) => {
-              const groupMissing = group.taskIds.filter((id) => !Object.hasOwn(results, id));
-              return groupMissing.length > 0 && hasPendingZeroReceiptWave(group);
-            })
-            .map(({ entry }) => entry);
+          const activeRefusals = [];
+          for (const { group, matchedWaves, entry } of candidateRefusals) {
+            const groupMissing = group.taskIds.filter((id) => !Object.hasOwn(results, id));
+            if (groupMissing.length === 0) continue;
+            const stillZeroReceipt = matchedWaves.some(
+              (w) =>
+                w.task_ids.length > 0 &&
+                w.task_ids.every((id) => !Object.hasOwn(results, id)),
+            );
+            if (stillZeroReceipt) {
+              activeRefusals.push(entry);
+            }
+          }
 
           if (activeRefusals.length === 0) return;
 
@@ -907,6 +1061,7 @@ export async function watchBatch({
             total,
             completed: Object.keys(results).length,
             missing,
+            ...partialMeta,
             refusals: activeRefusals,
             results,
           });
@@ -932,6 +1087,7 @@ export async function watchBatch({
           total,
           completed: Object.keys(results).length,
           missing_task_ids: missingTaskIds,
+          ...partialMeta,
           results,
         };
 

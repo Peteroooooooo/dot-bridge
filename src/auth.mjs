@@ -330,7 +330,7 @@ export function saveAuthStore(store, opts = {}) {
   const authFile = resolveAuthFile(opts);
   const normalized = migrateLegacyAuth(store);
   fs.mkdirSync(path.dirname(authFile), { recursive: true });
-  const tmpFile = `${authFile}.tmp.${process.pid}`;
+  const tmpFile = `${authFile}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}`;
   fs.writeFileSync(tmpFile, `${JSON.stringify(normalized, null, 2)}\n`, {
     encoding: 'utf8',
     mode: 0o600,
@@ -529,6 +529,44 @@ export async function refreshSession(authOverrideOrAccount, opts = {}) {
   const expiresAt = resolveExpiryIso(accessToken, session?.expires ?? null);
   const clearAuthCooldown =
     current.cooldownReason === 'AUTH_EXPIRED' || current.cooldownReason === 'http_401';
+  const expectedAccountId = current.accountId ?? null;
+
+  if (accountName) {
+    const freshStore = loadAuthStore(opts);
+    const freshRec = freshStore.accounts[accountName];
+    const cookiesChanged = Boolean(freshRec?.cookies && freshRec.cookies !== cookieHeader);
+    const accountChanged = Boolean(
+      expectedAccountId && freshRec?.accountId && freshRec.accountId !== expectedAccountId,
+    );
+    if (!freshRec || cookiesChanged || accountChanged) {
+      return {
+        ...current,
+        cookies: cookieHeader,
+        cookieHeader,
+        accessToken,
+        accountId,
+        expiresAt,
+        email: session?.user?.email ?? jwtPayload?.email ?? current.email ?? null,
+        ...(clearAuthCooldown ? { cooldownUntil: null, cooldownReason: null } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    const clearFreshAuthCooldown =
+      freshRec.cooldownReason === 'AUTH_EXPIRED' || freshRec.cooldownReason === 'http_401';
+    const merged = normalizeAccountRecord({
+      ...freshRec,
+      accessToken,
+      accountId: accountId ?? freshRec.accountId ?? null,
+      expiresAt,
+      email: session?.user?.email ?? jwtPayload?.email ?? freshRec.email ?? null,
+      ...(clearFreshAuthCooldown ? { cooldownUntil: null, cooldownReason: null } : {}),
+      updatedAt: new Date().toISOString(),
+    });
+    freshStore.accounts[accountName] = merged;
+    saveAuthStore(freshStore, opts);
+    return hydrateAccountForCaller(accountName, merged);
+  }
+
   const updated = {
     ...current,
     cookies: cookieHeader,
@@ -591,23 +629,31 @@ export async function addAccount(
   const explicitRoomId =
     typeof roomId === 'string' && roomId.trim() ? roomId.trim() : null;
 
+  const incomingAccountId =
+    accountId ??
+    parsedAccountId ??
+    jwtPayload?.['https://api.openai.com/auth']?.chatgpt_account_id ??
+    jwtPayload?.chatgpt_account_id ??
+    null;
+  const incomingEmail = jwtPayload?.email ?? null;
+  const sameAccountId =
+    Boolean(incomingAccountId && existing.accountId) && incomingAccountId === existing.accountId;
+  const sameEmail =
+    !incomingAccountId &&
+    Boolean(incomingEmail && existing.email) &&
+    incomingEmail.toLowerCase() === existing.email.toLowerCase();
+  const identityConfirmedSame = sameAccountId || sameEmail;
+
   const record = normalizeAccountRecord({
-    ...existing,
-    cookies: cookieHeader || existing.cookies || '',
-    accessToken: finalToken ?? existing.accessToken ?? null,
-    accountId:
-      accountId ??
-      parsedAccountId ??
-      jwtPayload?.['https://api.openai.com/auth']?.chatgpt_account_id ??
-      jwtPayload?.chatgpt_account_id ??
-      existing.accountId ??
-      null,
-    roomId: explicitRoomId ?? parsedRoomId ?? existing.roomId ?? null,
+    cookies: cookieHeader || (identityConfirmedSame ? existing.cookies || '' : ''),
+    accessToken: finalToken ?? (identityConfirmedSame && !cookieHeader ? existing.accessToken ?? null : null),
+    accountId: incomingAccountId ?? (identityConfirmedSame ? existing.accountId ?? null : null),
+    roomId: explicitRoomId ?? parsedRoomId ?? (identityConfirmedSame ? existing.roomId ?? null : null),
     maxConcurrency: maxConcurrency ?? existing.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY,
     cooldownUntil: null,
     cooldownReason: null,
-    email: jwtPayload?.email ?? existing.email ?? null,
-    source: source ?? existing.source ?? undefined,
+    email: incomingEmail ?? (identityConfirmedSame ? existing.email ?? null : null),
+    source: source ?? (identityConfirmedSame ? existing.source : undefined),
     updatedAt: new Date().toISOString(),
   });
 
@@ -633,6 +679,9 @@ export async function addAccount(
   let roomAutoBindWarning = null;
 
   if (!explicitRoomId && !currentRec?.roomId && Boolean(currentRec?.accessToken) && !disableAutoBind) {
+    const expectedToken = currentRec.accessToken;
+    const expectedCookies = currentRec.cookies ?? null;
+    const expectedAccountId = currentRec.accountId ?? null;
     try {
       let dots;
       if (hasExplicitListDots) {
@@ -659,14 +708,27 @@ export async function addAccount(
         withRoom[0] ??
         null;
       if (picked) {
-        updatedStore.accounts[validName] = {
-          ...currentRec,
-          roomId: picked.room_id.trim(),
-          updatedAt: new Date().toISOString(),
-        };
-        saveAuthStore(updatedStore, opts);
-        updatedStore = loadAuthStore(opts);
-        roomAutoBound = true;
+        const freshStore = loadAuthStore(opts);
+        const freshRec = freshStore.accounts[validName];
+        const sameCred =
+          freshRec?.accessToken === expectedToken ||
+          Boolean(expectedCookies && freshRec?.cookies === expectedCookies);
+        const sameAccount =
+          !expectedAccountId || !freshRec?.accountId || freshRec.accountId === expectedAccountId;
+        const stillUnboundSameCred =
+          Boolean(freshRec) && !freshRec.roomId && sameCred && sameAccount;
+        if (stillUnboundSameCred) {
+          freshStore.accounts[validName] = {
+            ...freshRec,
+            roomId: picked.room_id.trim(),
+            updatedAt: new Date().toISOString(),
+          };
+          saveAuthStore(freshStore, opts);
+          updatedStore = loadAuthStore(opts);
+          roomAutoBound = true;
+        } else {
+          updatedStore = freshStore;
+        }
       } else {
         roomAutoBindWarning = 'No Dot with a room_id was found for this account.';
       }
@@ -699,26 +761,36 @@ export async function importAuthFromFile(filePath, opts = {}) {
   const accountName = opts.account
     ? validateAccountName(opts.account)
     : (store.defaultAccount || 'default');
-  const existing = store.accounts[accountName] ?? {};
+  const existing = store.accounts[accountName] ?? null;
   const jwtPayload = decodeJwtPayload(accessToken);
+  const incomingAccountId =
+    accountIdFromCookie ??
+    jwtPayload?.['https://api.openai.com/auth']?.chatgpt_account_id ??
+    jwtPayload?.chatgpt_account_id ??
+    null;
+  const incomingEmail = jwtPayload?.email ?? null;
+  const identityConfirmedSame = Boolean(
+    existing &&
+      ((incomingAccountId && existing.accountId && incomingAccountId === existing.accountId) ||
+        (!incomingAccountId &&
+          incomingEmail &&
+          existing.email &&
+          incomingEmail.toLowerCase() === String(existing.email).toLowerCase())),
+  );
+  const preserved = identityConfirmedSame ? existing : {};
 
   const initialAuth = saveAuth(
     {
-      ...existing,
+      maxConcurrency: existing?.maxConcurrency ?? 5,
       cookies: cookieHeader,
       cookieHeader,
       accessToken,
-      accountId:
-        accountIdFromCookie ??
-        jwtPayload?.['https://api.openai.com/auth']?.chatgpt_account_id ??
-        jwtPayload?.chatgpt_account_id ??
-        existing.accountId ??
-        null,
-      roomId: roomId ?? existing.roomId ?? null,
+      accountId: incomingAccountId ?? preserved.accountId ?? null,
+      roomId: roomId ?? preserved.roomId ?? null,
       expiresAt: resolveExpiryIso(accessToken),
       cooldownUntil: null,
       cooldownReason: null,
-      email: jwtPayload?.email ?? existing.email ?? null,
+      email: incomingEmail ?? preserved.email ?? null,
       source: resolvedPath,
       updatedAt: new Date().toISOString(),
     },

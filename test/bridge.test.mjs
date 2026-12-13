@@ -1319,4 +1319,309 @@ describe('watchBatch early-abort on Dot chat refusal', () => {
       await fsp.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('ignores refusals belonging to another batch or preceding wave 2 dispatch', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-refusal-attr-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      await addAccount(
+        { name: 'acc1', token: makeFutureJwt('acct-attr'), roomId: 'room-attr', maxConcurrency: 1 },
+        { authFile },
+      );
+
+      const baseMs = new Date().getTime();
+      let call = 0;
+      await dispatchBatch({
+        spec: {
+          batch_id: 'attr-batch-01',
+          tasks: [
+            { task_id: 'w1', goal: 'Wave 1', write_scope: ['src/w1.mjs'] },
+            { task_id: 'w2', goal: 'Wave 2', write_scope: ['src/w2.mjs'] },
+          ],
+        },
+        cwd: tmpDir,
+        authFile,
+        sendFn: async () => {
+          call++;
+          return {
+            id: `msg-wave-${call}`,
+            created_at: new Date(baseMs + call * 5000).toISOString(),
+          };
+        },
+      });
+
+      const { resultsDir } = getBatchPaths(tmpDir, 'attr-batch-01');
+      // Wave 1 already completed on disk
+      await fsp.writeFile(
+        path.join(resultsDir, 'w1.json'),
+        JSON.stringify({ task_id: 'w1', status: 'COMPLETED' }),
+        'utf8',
+      );
+      setTimeout(async () => {
+        await fsp.writeFile(
+          path.join(resultsDir, 'w2.json'),
+          JSON.stringify({ task_id: 'w2', status: 'COMPLETED' }),
+          'utf8',
+        );
+      }, 120);
+
+      const res = await watchBatch({
+        batchId: 'attr-batch-01',
+        cwd: tmpDir,
+        timeoutMs: 3000,
+        pollMs: 25,
+        fallbackChat: true,
+        chatCheckIntervalMs: 25,
+        getMessagesFn: async () => [
+          // Refusal timestamped after wave 1 but BEFORE wave 2 -> must not abort wave 2
+          {
+            id: 'refuse-before-w2',
+            created_at: new Date(baseMs + 7000).toISOString(),
+            is_dot: true,
+            text: '未派发子代理，无法执行。',
+          },
+          // Unrelated user prompt + Dot refusal for another batch after wave 2 -> must not abort attr-batch-01
+          {
+            id: 'other-user-msg',
+            created_at: new Date(baseMs + 11000).toISOString(),
+            is_dot: false,
+            text: '[NEON->ASTRA | batch=other-batch-99]',
+          },
+          {
+            id: 'other-dot-refusal',
+            created_at: new Date(baseMs + 12000).toISOString(),
+            is_dot: true,
+            text: 'cannot dispatch other-batch-99',
+          },
+        ],
+      });
+
+      assert.equal(res.event, 'batch_complete');
+      assert.equal(res.completed, 2);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('hardening regressions (auth identity/race, partial manifest, CLI flags)', () => {
+  it('clears stale roomId/cookies when replacing an alias with a different account, preserves for same account', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-auth-ident-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      await addAccount(
+        {
+          name: 'slot1',
+          token: makeFutureJwt('acct-old', 'old@example.com'),
+          roomId: 'room-old',
+        },
+        { authFile },
+      );
+
+      // Same accountId token refresh -> preserves roomId
+      const sameRes = await addAccount(
+        {
+          name: 'slot1',
+          token: makeFutureJwt('acct-old', 'old@example.com'),
+        },
+        {
+          authFile,
+          listDotsFn: async () => [{ room_id: 'room-should-not-override', status: 'active' }],
+        },
+      );
+      assert.equal(sameRes.roomId, 'room-old');
+
+      // Different accountId -> must NOT inherit room-old
+      const diffRes = await addAccount(
+        {
+          name: 'slot1',
+          token: makeFutureJwt('acct-new', 'new@example.com'),
+        },
+        {
+          authFile,
+          listDotsFn: async () => [],
+        },
+      );
+      assert.equal(diffRes.accountId, 'acct-new');
+      assert.equal(diffRes.roomId, null);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not resurrect a removed account during in-flight autoBindRoom', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-auth-race-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      await addAccount(
+        { name: 'ephemeral', token: makeFutureJwt('acct-eph') },
+        {
+          authFile,
+          listDotsFn: async () => {
+            removeAccount('ephemeral', { authFile });
+            return [{ room_id: 'room-late', status: 'active' }];
+          },
+        },
+      );
+
+      const accounts = listAccounts({ authFile });
+      assert.equal(accounts.some((a) => a['name'] === 'ephemeral'), false);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('persists partial manifest when a later wave fails with no healthy failover account', async () => {
+    clearCooldown();
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-partial-manifest-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      await addAccount(
+        { name: 'only1', token: makeFutureJwt('acct-only1'), roomId: 'room-only1', maxConcurrency: 1 },
+        { authFile },
+      );
+
+      let calls = 0;
+      let caught = null;
+      try {
+        await dispatchBatch({
+          spec: {
+            batch_id: 'partial-01',
+            tasks: [
+              { task_id: 'p1', goal: 'First', write_scope: ['src/p1.mjs'] },
+              { task_id: 'p2', goal: 'Second', write_scope: ['src/p2.mjs'] },
+            ],
+          },
+          cwd: tmpDir,
+          authFile,
+          sendFn: async () => {
+            calls++;
+            if (calls === 2) {
+              const err = new Error('Rate limited');
+              err.status = 429;
+              err.code = 'RATE_LIMITED';
+              throw err;
+            }
+            return { id: 'msg-p1', created_at: new Date().toISOString() };
+          },
+        });
+      } catch (err) {
+        caught = err;
+      }
+
+      assert.ok(caught, 'should rethrow dispatch failure');
+      assert.equal(caught.code, 'NO_HEALTHY_ACCOUNTS');
+      assert.deepEqual(caught.dispatched_task_ids, ['p1']);
+      assert.deepEqual(caught.unsent_task_ids, ['p2']);
+      assert.ok(caught.partial_manifest_path);
+
+      const manifest = JSON.parse(await fsp.readFile(caught.partial_manifest_path, 'utf8'));
+      assert.equal(manifest.partial, true);
+      const manifestTaskIds = [];
+      for (const t of manifest.tasks) manifestTaskIds.push(t.task_id);
+      assert.deepEqual(manifestTaskIds, ['p1']);
+      assert.deepEqual(manifest.unsent_task_ids, ['p2']);
+
+      // Watching a partial manifest must preserve partial + unsent_task_ids on batch_complete
+      const { resultsDir } = getBatchPaths(tmpDir, 'partial-01');
+      await fsp.writeFile(
+        path.join(resultsDir, 'p1.json'),
+        JSON.stringify({ task_id: 'p1', status: 'COMPLETED' }),
+        'utf8',
+      );
+      const watched = await watchBatch({ batchId: 'partial-01', cwd: tmpDir, timeoutMs: 2000, pollMs: 25 });
+      assert.equal(watched.event, 'batch_complete');
+      assert.equal(watched.partial, true);
+      assert.deepEqual(watched.unsent_task_ids, ['p2']);
+    } finally {
+      clearCooldown();
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('parses --flag=false as false and rejects invalid boolean flag values in CLI', async () => {
+    let err = null;
+    try {
+      await execFileAsync(process.execPath, [CLI_PATH, 'send', '--room', 'r1', '--text', 'hi', '--wait=maybe']);
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err);
+    const parsed = JSON.parse(err.stderr.trim());
+    assert.equal(parsed.code, 'INVALID_ARGS');
+
+    // --wait=false should fail on missing auth (not invalid timeout) while --wait=true --timeout=bad fails with INVALID_ARGS before send
+    let badTimeoutErr = null;
+    try {
+      await execFileAsync(process.execPath, [
+        CLI_PATH,
+        'send',
+        '--room',
+        'r1',
+        '--text',
+        'hi',
+        '--wait=true',
+        '--timeout',
+        'notanumber',
+      ]);
+    } catch (e) {
+      badTimeoutErr = e;
+    }
+    assert.ok(badTimeoutErr);
+    assert.equal(JSON.parse(badTimeoutErr.stderr.trim()).code, 'INVALID_ARGS');
+
+    // Mutually exclusive --text and --text-file, and empty --account
+    for (const badArgs of [
+      [CLI_PATH, 'send', '--room', 'r1', '--text', 'hi', '--text-file', 'a.txt'],
+      [CLI_PATH, 'dots', '--account='],
+    ]) {
+      let e = null;
+      try {
+        await execFileAsync(process.execPath, badArgs);
+      } catch (err2) {
+        e = err2;
+      }
+      assert.ok(e);
+      assert.equal(JSON.parse(e.stderr.trim()).code, 'INVALID_ARGS');
+    }
+  });
+
+  it('rejects reusing a non-dry-run batch_id while allowing dry-run followed by real dispatch', async () => {
+    clearCooldown();
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-batch-reuse-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      await addAccount(
+        { name: 'acc1', token: makeFutureJwt('acct-reuse'), roomId: 'room-reuse', maxConcurrency: 5 },
+        { authFile },
+      );
+      const spec = {
+        batch_id: 'reuse-01',
+        tasks: [{ task_id: 't1', goal: 'Task 1', write_scope: ['src/t1.mjs'] }],
+      };
+      // Dry-run first
+      await dispatchBatch({ spec, cwd: tmpDir, authFile, dryRun: true });
+      // Real dispatch with the same spec must succeed
+      await dispatchBatch({
+        spec,
+        cwd: tmpDir,
+        authFile,
+        sendFn: async () => ({ id: 'msg-reuse-1', created_at: new Date().toISOString() }),
+      });
+      // Reusing the same batch_id again must fail with BATCH_ALREADY_EXISTS
+      await assert.rejects(
+        () =>
+          dispatchBatch({
+            spec,
+            cwd: tmpDir,
+            authFile,
+            sendFn: async () => ({ id: 'msg-reuse-2', created_at: new Date().toISOString() }),
+          }),
+        { code: 'BATCH_ALREADY_EXISTS' },
+      );
+    } finally {
+      clearCooldown();
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
