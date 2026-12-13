@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { sendMessage, getMessages } from './client.mjs';
+import { validateStrictTasks, assessReceipts } from './strict.mjs';
 import {
   buildAccountStates,
   selectAccountsForTasks,
@@ -775,6 +776,7 @@ export async function watchBatch({
   timeoutMs = 1500000,
   pollMs = BATCH_WATCH_POLL_MS,
   fallbackChat = false,
+  strict = false,
   checkChatRefusal = false,
   chatCheckIntervalMs = DEFAULT_CHAT_CHECK_INTERVAL_MS,
   authFile,
@@ -793,10 +795,38 @@ export async function watchBatch({
       `Failed to read batch manifest at ${batchPaths.manifestFile}: ${err?.message ?? err}`,
     );
     wrapped.code = 'MANIFEST_NOT_FOUND';
+    if (strict) {
+      return { event: 'batch_failed', batch_id: safeBatchId,
+        code: err instanceof SyntaxError ? 'INVALID_MANIFEST' : wrapped.code, error: wrapped.message };
+    }
     throw wrapped;
   }
 
-  const expectedTaskIds = (manifest.tasks ?? []).map((t) => t.task_id);
+  let expectedTaskIds;
+  if (strict) {
+    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest) ||
+        manifest.batch_id !== safeBatchId || manifest.dry_run || manifest.partial ||
+        manifest.unsent_task_ids?.length || !Array.isArray(manifest.tasks) || !manifest.tasks.length) {
+      return { event: 'batch_failed', batch_id: safeBatchId, code: 'INCOMPLETE_MANIFEST' };
+    }
+    try {
+      validateStrictTasks(manifest.tasks);
+      expectedTaskIds = manifest.tasks.map(task => {
+        if (typeof task.task_id !== 'string') {
+          throw Object.assign(new Error('Invalid taskId: must be a string'), { code: 'INVALID_TASK_ID' });
+        }
+        return validateTaskId(task.task_id);
+      });
+    } catch (err) {
+      return { event: 'batch_failed', batch_id: safeBatchId,
+        code: err?.code ?? 'INVALID_MANIFEST', error: err?.message ?? String(err) };
+    }
+    if (new Set(expectedTaskIds.map(id => id.toLowerCase())).size !== expectedTaskIds.length) {
+      return { event: 'batch_failed', batch_id: safeBatchId, code: 'DUPLICATE_TASK_ID' };
+    }
+  } else {
+    expectedTaskIds = (manifest.tasks ?? []).map(task => task.task_id);
+  }
   const total = expectedTaskIds.length;
   const partialMeta = manifest.partial
     ? {
@@ -811,7 +841,7 @@ export async function watchBatch({
     canonicalByFileLower.set(`${id}.json`.toLowerCase(), id);
   }
 
-  const results = {};
+  const results = strict ? Object.create(null) : {};
   if (total === 0) {
     return {
       event: 'batch_complete',
@@ -872,7 +902,26 @@ export async function watchBatch({
         if (settled) return;
         settled = true;
         cleanup();
-        resolve(payload);
+        if (!strict || payload.event !== 'batch_complete') {
+          resolve(payload);
+          return;
+        }
+        resolve((async () => {
+          const first = assessReceipts(payload, manifest.tasks);
+          if (first.event === 'batch_failed') {
+            // A worker may have replaced an invalid receipt since it was first read.
+            await Promise.all(first.failures.map(async ({ task_id }) => {
+              const receiptFile = path.join(batchPaths.resultsDir, `${task_id}.json`);
+              try {
+                results[task_id] = await readReceiptWithRetry(receiptFile, 5, 50);
+              } catch {
+                // Keep the original receipt and its failure when the re-read fails.
+              }
+            }));
+            return assessReceipts(payload, manifest.tasks);
+          }
+          return first;
+        })());
       };
 
       const checkTaskFile = (taskId) => {

@@ -79,11 +79,13 @@ $CLI dispatch-batch --spec "<spec.json>" --cwd "<cwd>" [--accounts a,b] [--room 
 
 通过 Claude Code 的 `Monitor`（或后台进程）启动 `watch-batch`：
 - 每到达 1 个子任务回执输出 1 行紧凑 JSONL（`event: "task_receipt"`）。
-- 全部 `N/N` 落盘立即输出 `event: "batch_complete"` 并退出码 `0`。
+- 默认收齐 `N/N` 回执即输出 `batch_complete`，退出码 `0`，不代表任务都成功。
+- 单账号和多账号批次都可给 `watch-batch` 加 `--strict`。使用正式且完整的清单（非 dry-run、非部分派发、无未发送任务），每项使用合法且唯一的字符串 `task_id`；`write_scope` 仅用安全相对路径，不用通配符（如 `*`）、`.`、`..`、绝对路径或含 `.git`、`.secrets`、`.agent-bridge` 的路径，只读填 `[]`。
+- 严格校验通过时，`batch_complete` 带 `review_required: true`。遇清单异常，或回执为 `BLOCKED`、`PLAN_DEVIATION`、越界或无通过的验证证据，返回 `batch_failed`、退出码 `1`，分别看 `code` 或 `failures`，原回执保留。
 - 启用 `--fallback-chat` 时，除了超时拉取房间消息排错外，还会定期轻检 Dot 聊天记录；若检测到显式拒派/未启动（如“未启动 / 未派发 / 无法执行 / cannot dispatch”）且对应波次尚无回执落盘，立即清理监听并输出 `event: "batch_refused"`、退出码 `1`，避免白等超时。
 
 ```bash
-$CLI watch-batch --batch "<batch_id>" --cwd "<cwd>" --timeout 1500 --fallback-chat
+$CLI watch-batch --batch "<batch_id>" --cwd "<cwd>" --timeout 1500 --fallback-chat [--strict]
 ```
 
 ## 3. 单任务派单流程
@@ -123,7 +125,7 @@ $CLI dispatch \
 - **模式 1** 收到 `batch_complete` 或 `event: "done"` 后，绝不盲信回执口头声明——总控必须在本地独立运行 `git -C "<cwd>" status`、`git -C "<cwd>" diff` 与任务单要求的编译/测试命令，确认改动严格落在 `write_scope` 内、退出码为 0 且无遗留 `.tmp` 文件。
 - **模式 2** 下总控不必逐行通读全部源码，但仍需核对 `git status` 未越界、审查回执无未解 `high` 问题且最终测试通过。
 
-当回执状态为 `PLAN_DEVIATION`、`BLOCKED`、收到 `NEEDS_CLARIFICATION` 或 `batch_refused` 时：
+当回执为 `PLAN_DEVIATION`、`BLOCKED`，或收到 `NEEDS_CLARIFICATION`、`batch_refused`、`batch_failed` 时：
 - **严禁破坏现场**：不要执行 `git checkout -- .`、`git reset --hard` 或自动提交半成品。
 - **计划证伪 / 越界 / 连续 2 次根因修复失败**：核对代码证据，由总控缩小或重写任务单后重新派发，或转由本地处理。
 - **破坏性操作 / 数据迁移 / 安全权衡 / 产品取舍**：立即暂停派单，将代码证据与 1–2 个最小选项呈现给用户决策，获批后再继续。

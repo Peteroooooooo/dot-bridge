@@ -40,7 +40,7 @@ Usage:
   dot-bridge dispatch --room <id> --worktree <dir> --task-file <path> [--task-id <id>] [--account <name>] [--wait] [--jsonl] [--timeout <sec>]
   dot-bridge wait --room <id> --worktree <dir> --task-id <id> --after <iso> [--account <name>] [--jsonl] [--timeout <sec>]
   dot-bridge dispatch-batch [--spec <path-to-json>] [--cwd <dir>] [--accounts <a,b>] [--room <roomId>] [--dry-run]
-  dot-bridge watch-batch --batch <batch_id> [--cwd <dir>] [--timeout <sec>] [--fallback-chat]
+  dot-bridge watch-batch --batch <batch_id> [--cwd <dir>] [--timeout <sec>] [--fallback-chat] [--strict]
   dot-bridge --help
 
 Options:
@@ -64,6 +64,7 @@ Options:
   --task-id <id>        Task identifier (default: derived from --task-file basename)
   --after <iso>         ISO-8601 timestamp lower bound for Dot replies
   --dry-run             Write batch files and print planned dispatches without sending
+  --strict              On watch-batch, validate write scope and successful receipts
   --fallback-chat       Check Dot chat for upfront refusals and fetch messages on watch-batch timeout
   --wait                Wait for Dot reply or task receipt
   --jsonl               Emit compact (<300B) JSON lines for Monitor integration
@@ -71,7 +72,7 @@ Options:
   -h, --help            Show this help message
 `;
 
-const BOOLEAN_FLAGS = new Set(['wait', 'jsonl', 'help', 'h', 'dry-run', 'fallback-chat']);
+const BOOLEAN_FLAGS = new Set(['wait', 'jsonl', 'help', 'h', 'dry-run', 'fallback-chat', 'strict']);
 
 function parseCliArgs(argv) {
   const positionals = [];
@@ -487,11 +488,12 @@ async function runWatchBatch(flags) {
     cwd,
     timeoutMs,
     fallbackChat,
+    strict: Boolean(flags.strict),
     onReceipt: (ev) => writeJsonl(ev),
   });
 
   writeRawJsonl(result);
-  if (result.event === 'batch_timeout' || result.event === 'batch_refused') {
+  if (result.event !== 'batch_complete') {
     process.exitCode = 1;
   }
 }
@@ -507,6 +509,10 @@ async function main() {
 
   if (flags.account !== undefined && !String(flags.account).trim()) {
     throw createCliError('Invalid --account: value cannot be empty', 'INVALID_ARGS');
+  }
+
+  if (flags.strict !== undefined && command !== 'watch-batch') {
+    throw createCliError('--strict requires watch-batch.', 'INVALID_ARGS');
   }
 
   switch (command) {

@@ -119,6 +119,10 @@ $CLI dispatch-batch --spec ./batch-spec.json --cwd "/path/to/repo"
 $CLI watch-batch --batch feat-01 --cwd "/path/to/repo" --timeout 600 --fallback-chat
 ```
 
+- **默认监听**：收齐回执即返回 `batch_complete`（退出码 `0`），不代表每项任务都成功。
+- **严格监听**：`watch-batch --strict` 适用于单账号和多账号，不影响派发。请使用正式且完整的批次清单（非 dry-run、非部分派发、无未发送任务），每个 `task_id` 必须是合法且唯一的字符串。`write_scope` 只填安全的相对路径，不用通配符（如 `*`）、`.`、`..`、绝对路径，或包含 `.git`、`.secrets`、`.agent-bridge` 的路径；只读任务填 `[]`。
+- **回执结果**：`task_id` 须匹配，状态须为 `COMPLETED` 或 `LOCAL_FIX_COMPLETED`，并有非空摘要、通过的验证证据和范围内的相对 `files_changed`。通过时 `batch_complete` 带 `review_required: true`，仍需独立验收；不通过时返回 `batch_failed`（退出码 `1`），清单异常查 `code`，回执异常查 `failures`，原回执保留。
+
 ### 3. 常用命令速查
 
 | 命令 | 作用 |
@@ -127,7 +131,7 @@ $CLI watch-batch --batch feat-01 --cwd "/path/to/repo" --timeout 600 --fallback-
 | `auth add / use / remove` | 导入并自动绑定 `room_id`、切换默认、删除账号 |
 | `dots --account <名>` | 列出该账号下的 Dot 及 `room_id` |
 | `dispatch-batch --spec <文件> --cwd <目录>` | 校验写边界、生成任务单、按账号池自动分波（`<= 6`/波）批量派活 |
-| `watch-batch --batch <批次> --cwd <目录>` | 监听结果目录，收齐退出码 `0`；拒派早停（`batch_refused`）或超时退出码 `1` |
+| `watch-batch --batch <批次> --cwd <目录> [--strict]` | 默认收齐退出 `0`；严格校验失败（`batch_failed`）、拒派或超时退出 `1` |
 | `npm test` | 运行本地全套单测 |
 
 ### 4. 接进 Claude Code 或其他 Agent
