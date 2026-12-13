@@ -43,7 +43,7 @@ $CLI dots --limit 20 [--account <name>]
 
 ### Step 1：准备 Batch Spec JSON
 
-构造 spec（确保每个任务的 `write_scope` 严格互斥，`dispatch-batch` 会自动做路径与父子目录重叠校验，冲突即报 `WRITE_SCOPE_CONFLICT`）：
+构造 spec（确保每个任务的 `write_scope` 严格互斥，`dispatch-batch` 会自动做路径与父子目录重叠校验，冲突即报 `WRITE_SCOPE_CONFLICT`）。`model_hint` 默认 `"Astra 6.3"`，**可直接带上思考档位/强度**（如 `"Astra 6.3 high"`、`"Astra 6.3 max"`、`"Astra 6.3 ultra"`），由总控 Agent 按任务难度自主选用或按用户指定填写：
 
 ```json
 {

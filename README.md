@@ -80,7 +80,7 @@ $CLI dots --account default --limit 5
 
 ### 2. 写任务清单 & 派活收口
 
-准备一个 `batch-spec.json`：
+准备一个 `batch-spec.json`（`model_hint` 默认 `"Astra 6.3"`，**可直接指定思考档位**，比如 `"Astra 6.3 high"`、`"Astra 6.3 max"`、`"Astra 6.3 ultra"`）：
 
 ```json
 {
