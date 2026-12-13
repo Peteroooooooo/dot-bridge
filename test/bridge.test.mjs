@@ -1,0 +1,1322 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  parseCookieInput,
+  decodeJwtPayload,
+  loadAuthStore,
+  listAccounts,
+  addAccount,
+  useAccount,
+  removeAccount,
+  getAuthStatus,
+} from '../src/auth.mjs';
+import {
+  selectAccountsForTasks,
+  markCooldown,
+  clearCooldown,
+} from '../src/pool.mjs';
+import {
+  getBridgePaths,
+  getBatchPaths,
+  readReceiptWithRetry,
+  buildDispatchPrompt,
+  waitForTask,
+  validateDisjointWriteScopes,
+  dispatchBatch,
+  watchBatch,
+  TERMINAL_RE,
+  REFUSAL_RE,
+  MAX_DOT_SUBAGENTS_PER_WAVE,
+} from '../src/bridge.mjs';
+import { truncateUtf8, formatCompactJsonLine } from '../src/cli.mjs';
+
+const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CLI_PATH = path.resolve(__dirname, '..', 'src', 'cli.mjs');
+
+function makeUnsignedJwt(payload) {
+  const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  return `${header}.${body}.`;
+}
+
+function makeFutureJwt(accountId, email = 'dev@example.com') {
+  const exp = Math.floor(Date.now() / 1000) + 86400;
+  return makeUnsignedJwt({
+    sub: `user-${accountId}`,
+    exp,
+    'https://api.openai.com/auth': {
+      chatgpt_account_id: accountId,
+    },
+    'https://api.openai.com/profile': {
+      email,
+    },
+  });
+}
+
+describe('parseCookieInput', () => {
+  it('parses Cookie-Editor JSON array format', () => {
+    const raw = JSON.stringify([
+      { name: '__Secure-next-auth.session-token', value: 'sess_abc123' },
+      { name: '_account', value: 'acct_editor_01' },
+      { name: 'oai-did', value: 'device_xyz' },
+    ]);
+    const res = parseCookieInput(raw);
+    assert.equal(
+      res.cookieHeader,
+      '__Secure-next-auth.session-token=sess_abc123; _account=acct_editor_01; oai-did=device_xyz',
+    );
+    assert.equal(res.accountIdFromCookie, 'acct_editor_01');
+    assert.equal(res.accessToken, null);
+  });
+
+  it('parses raw cookie header string', () => {
+    const raw = 'Cookie: foo=bar; _account=acct_raw_02; baz=qux\n';
+    const res = parseCookieInput(raw);
+    assert.equal(res.cookieHeader, 'foo=bar; _account=acct_raw_02; baz=qux');
+    assert.equal(res.accountIdFromCookie, 'acct_raw_02');
+    assert.equal(res.accessToken, null);
+  });
+
+  it('parses JSON object format with cookies map and accessToken', () => {
+    const raw = JSON.stringify({
+      cookies: {
+        _account: 'acct_obj_03',
+        session: 'tok_999',
+      },
+      accessToken: 'eyJ.payload.sig',
+    });
+    const res = parseCookieInput(raw);
+    assert.equal(res.cookieHeader, '_account=acct_obj_03; session=tok_999');
+    assert.equal(res.accountIdFromCookie, 'acct_obj_03');
+    assert.equal(res.accessToken, 'eyJ.payload.sig');
+  });
+
+  it('parses object format with cookieHeader and explicit accountId fallback', () => {
+    const res = parseCookieInput({
+      cookieHeader: 'a=1; b=2',
+      accountId: 'acct_explicit_04',
+      accessToken: 'tok_explicit',
+    });
+    assert.equal(res.cookieHeader, 'a=1; b=2');
+    assert.equal(res.accountIdFromCookie, 'acct_explicit_04');
+    assert.equal(res.accessToken, 'tok_explicit');
+  });
+});
+
+describe('decodeJwtPayload', () => {
+  it('decodes synthetic unsigned JWT with OpenAI auth and profile claims', () => {
+    const exp = 1893456000;
+    const jwt = makeUnsignedJwt({
+      sub: 'user-123',
+      exp,
+      'https://api.openai.com/auth': {
+        chatgpt_account_id: 'acct-jwt-999',
+      },
+      'https://api.openai.com/profile': {
+        email: 'dev@example.com',
+      },
+    });
+
+    const payload = decodeJwtPayload(jwt);
+    assert.ok(payload);
+    assert.equal(payload.sub, 'user-123');
+    assert.equal(payload.exp, exp);
+    assert.equal(payload.chatgpt_account_id, 'acct-jwt-999');
+    assert.equal(payload.email, 'dev@example.com');
+  });
+
+  it('returns null for malformed or empty input', () => {
+    assert.equal(decodeJwtPayload(null), null);
+    assert.equal(decodeJwtPayload('not-a-jwt'), null);
+    assert.equal(decodeJwtPayload('a.!!!invalid!!!.c'), null);
+  });
+});
+
+describe('multi-account auth store & legacy migration', () => {
+  it('transparently reads legacy single-account auth.json as "default" and persists v2 on update', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-auth-legacy-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      const legacyToken = makeFutureJwt('acct-legacy-01');
+      await fsp.writeFile(
+        authFile,
+        JSON.stringify({
+          cookieHeader: '_account=acct-legacy-01; sess=secret_cookie',
+          accessToken: legacyToken,
+          accountId: 'acct-legacy-01',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        }),
+        'utf8',
+      );
+
+      const store = loadAuthStore({ authFile });
+      assert.equal(store.version, 2);
+      assert.equal(store.defaultAccount, 'default');
+      assert.equal(store.accounts.default.accountId, 'acct-legacy-01');
+      assert.equal(store.accounts.default.maxConcurrency, 5);
+
+      const status = getAuthStatus({ authFile });
+      assert.equal(status.name, 'default');
+      assert.equal(status.configured, true);
+      assert.equal(status.isExpired, false);
+      assert.equal(status.isDefault, true);
+      assert.equal('accessToken' in status, false);
+      assert.equal('cookies' in status, false);
+
+      // Adding a second account persists the v2 schema cleanly
+      const token2 = makeFutureJwt('acct-worker-02');
+      await addAccount(
+        { name: 'worker2', token: token2, roomId: 'room-w2', maxConcurrency: 3 },
+        { authFile },
+      );
+      const rawPersisted = JSON.parse(await fsp.readFile(authFile, 'utf8'));
+      assert.equal(rawPersisted.version, 2);
+      assert.equal(rawPersisted.defaultAccount, 'default');
+      assert.ok(rawPersisted.accounts.default);
+      assert.ok(rawPersisted.accounts.worker2);
+      assert.equal(rawPersisted.accounts.worker2.roomId, 'room-w2');
+      assert.equal(rawPersisted.accounts.worker2.maxConcurrency, 3);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports pool CRUD (add, list, use, remove) with secret redaction', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-auth-crud-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      const t1 = makeFutureJwt('acct-alpha');
+      const t2 = makeFutureJwt('acct-beta');
+
+      const added1 = await addAccount(
+        { name: 'alpha', token: t1, roomId: 'room-a', maxConcurrency: 4 },
+        { authFile },
+      );
+      assert.equal(added1.name, 'alpha');
+      assert.equal(added1.isDefault, true);
+      assert.equal(added1.roomId, 'room-a');
+      assert.equal('accessToken' in added1, false);
+
+      await addAccount(
+        { name: 'beta', token: t2, roomId: 'room-b', maxConcurrency: 6 },
+        { authFile },
+      );
+
+      let list = listAccounts({ authFile });
+      assert.equal(list.length, 2);
+      for (const item of list) {
+        assert.equal('accessToken' in item, false);
+        assert.equal('cookies' in item, false);
+        assert.equal('cookieHeader' in item, false);
+      }
+
+      const switched = useAccount('beta', { authFile });
+      assert.equal(switched.name, 'beta');
+      assert.equal(switched.isDefault, true);
+
+      const removed = removeAccount('beta', { authFile });
+      assert.equal(removed.removed, 'beta');
+      assert.equal(removed.defaultAccount, 'alpha');
+
+      list = listAccounts({ authFile });
+      assert.equal(list.length, 1);
+      assert.equal(list[0].name, 'alpha');
+      assert.equal(list[0].isDefault, true);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('pool scheduler (Least-In-Flight & cooldown failover)', () => {
+  it('assigns tasks by lowest inFlight/maxConcurrency ratio, tie-breaking by lowest inFlight', () => {
+    clearCooldown();
+    const now = Date.now();
+    const accounts = [
+      { name: 'acc1', isExpired: false, cooldownUntil: null, inFlight: 2, maxConcurrency: 4 }, // ratio 0.5
+      { name: 'acc2', isExpired: false, cooldownUntil: null, inFlight: 1, maxConcurrency: 2 }, // ratio 0.5, lower inFlight!
+      { name: 'acc3', isExpired: true, cooldownUntil: null, inFlight: 0, maxConcurrency: 5 }, // expired
+      {
+        name: 'acc4',
+        isExpired: false,
+        cooldownUntil: new Date(now + 60000).toISOString(),
+        inFlight: 0,
+        maxConcurrency: 5,
+      }, // cooled down
+    ];
+    const tasks = [{ task_id: 't1' }, { task_id: 't2' }, { task_id: 't3' }];
+
+    const assigned = selectAccountsForTasks(tasks, accounts, { now });
+    assert.equal(assigned.has('acc3'), false);
+    assert.equal(assigned.has('acc4'), false);
+    // t1 -> acc2 (tie at 0.5, acc2 has inFlight=1 < 2 -> becomes 2/2=1.0)
+    // t2 -> acc1 (0.5 < 1.0 -> becomes 3/4=0.75)
+    // t3 -> acc1 (0.75 < 1.0 -> becomes 4/4=1.0)
+    assert.deepEqual(
+      assigned.get('acc2').map((t) => t.task_id),
+      ['t1'],
+    );
+    assert.deepEqual(
+      assigned.get('acc1').map((t) => t.task_id),
+      ['t2', 't3'],
+    );
+  });
+
+  it('marks cooldown on 429 and fails over tasks to healthy accounts during dispatchBatch', async () => {
+    clearCooldown();
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-failover-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      await addAccount(
+        { name: 'a1', token: makeFutureJwt('acct-1'), roomId: 'room-1', maxConcurrency: 5 },
+        { authFile },
+      );
+      await addAccount(
+        { name: 'a2', token: makeFutureJwt('acct-2'), roomId: 'room-2', maxConcurrency: 5 },
+        { authFile },
+      );
+
+      const sentCalls = [];
+      const sendFn = async (roomId, _text, opts) => {
+        sentCalls.push({ roomId, account: opts.account });
+        if (opts.account === 'a1') {
+          const err = new Error('Rate limited');
+          err.status = 429;
+          err.code = 'RATE_LIMITED';
+          err.retryAfterMs = 120000;
+          throw err;
+        }
+        return { id: `msg-${sentCalls.length}`, created_at: new Date().toISOString() };
+      };
+
+      const res = await dispatchBatch({
+        spec: {
+          batch_id: 'failover-01',
+          tasks: [
+            { task_id: 't1', goal: 'Task 1', write_scope: ['src/a.mjs'] },
+            { task_id: 't2', goal: 'Task 2', write_scope: ['src/b.mjs'] },
+          ],
+        },
+        cwd: tmpDir,
+        authFile,
+        sendFn,
+      });
+
+      assert.equal(res.ok, true);
+      assert.equal(res.total_tasks, 2);
+      // Every delivered dispatch must have landed on a2 after a1 hit 429, coalesced into 1 batch message
+      assert.equal(res.dispatches.length, 1);
+      assert.ok(res.dispatches.every((d) => d.account === 'a2'));
+      const deliveredIds = res.dispatches.flatMap((d) => d.task_ids).sort();
+      assert.deepEqual(deliveredIds, ['t1', 't2']);
+
+      // Verify a1 is now marked in cooldown in auth.json
+      const statusA1 = getAuthStatus({ account: 'a1', authFile });
+      assert.ok(statusA1.cooldownUntil);
+      assert.ok(Date.parse(statusA1.cooldownUntil) > Date.now());
+    } finally {
+      clearCooldown();
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('markCooldown excludes account until expiry and recovers automatically afterwards', () => {
+    clearCooldown();
+    const now = Date.now();
+    const states = [
+      { name: 'primary', isExpired: false, cooldownUntil: null, inFlight: 0, maxConcurrency: 5 },
+      { name: 'backup', isExpired: false, cooldownUntil: null, inFlight: 0, maxConcurrency: 5 },
+    ];
+    markCooldown('primary', 30000, 'RATE_LIMITED', { now, persist: false, accountStates: states });
+    const assigned = selectAccountsForTasks([{ task_id: 'x1' }], states, { now });
+    assert.equal(assigned.has('primary'), false);
+    assert.deepEqual(
+      assigned.get('backup').map((t) => t.task_id),
+      ['x1'],
+    );
+    // Once cooldown expires, primary is healthy again
+    const recovered = selectAccountsForTasks([{ task_id: 'x2' }], states, { now: now + 30001 });
+    assert.equal(recovered.has('primary'), true);
+    clearCooldown();
+  });
+});
+
+describe('validateDisjointWriteScopes', () => {
+  it('accepts disjoint files and sibling directories with shared prefix', () => {
+    const res = validateDisjointWriteScopes([
+      { task_id: 't1', write_scope: ['src/auth', 'src/a.mjs'] },
+      { task_id: 't2', write_scope: ['src/auth-helper', 'src/b.mjs'] },
+    ]);
+    assert.equal(res.ok, true);
+  });
+
+  it('rejects Windows case-insensitive exact file overlap with WRITE_SCOPE_CONFLICT', () => {
+    assert.throws(
+      () =>
+        validateDisjointWriteScopes(
+          [
+            { task_id: 't1', write_scope: ['C:\\Repo\\Src\\Auth.mjs'] },
+            { task_id: 't2', write_scope: ['c:/repo/src/auth.mjs'] },
+          ],
+          { caseInsensitive: true },
+        ),
+      (err) => err?.code === 'WRITE_SCOPE_CONFLICT' && err.conflicts?.length === 1,
+    );
+  });
+
+  it('rejects parent/child directory overlap across tasks', () => {
+    assert.throws(
+      () =>
+        validateDisjointWriteScopes([
+          { task_id: 't1', write_scope: ['src/modules'] },
+          { task_id: 't2', write_scope: ['src/modules/payments/index.mjs'] },
+        ]),
+      { code: 'WRITE_SCOPE_CONFLICT' },
+    );
+  });
+
+  it('rejects root "." overlap, directory globs, and UNC case-insensitive overlap', () => {
+    assert.throws(
+      () =>
+        validateDisjointWriteScopes([
+          { task_id: 't1', write_scope: ['.'] },
+          { task_id: 't2', write_scope: ['src/a.mjs'] },
+        ]),
+      { code: 'WRITE_SCOPE_CONFLICT' },
+    );
+    assert.throws(
+      () =>
+        validateDisjointWriteScopes([
+          { task_id: 't1', write_scope: ['src/**'] },
+          { task_id: 't2', write_scope: ['src/nested/b.mjs'] },
+        ]),
+      { code: 'WRITE_SCOPE_CONFLICT' },
+    );
+    assert.throws(
+      () =>
+        validateDisjointWriteScopes(
+          [
+            { task_id: 't1', write_scope: ['\\\\Server\\Share\\Dir'] },
+            { task_id: 't2', write_scope: ['//server/share/dir/sub/file.mjs'] },
+          ],
+          { caseInsensitive: true },
+        ),
+      { code: 'WRITE_SCOPE_CONFLICT' },
+    );
+  });
+});
+
+describe('dispatch-batch --dry-run', () => {
+  it('creates batch layout, 5-part contracts, and Astra 6.3 prompt via CLI --dry-run', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-batch-dry-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    const specFile = path.join(tmpDir, 'spec.json');
+    try {
+      const spec = {
+        batch_id: 'batch-dry-01',
+        tasks: [
+          {
+            task_id: 'mod-a',
+            title: 'Module A',
+            goal: 'Implement module A',
+            write_scope: ['src/mod-a.mjs'],
+            context: 'Keep zero deps',
+            verification: 'node --test',
+            non_goals: 'Do not touch mod-b',
+          },
+          {
+            task_id: 'mod-b',
+            title: 'Module B',
+            goal: 'Implement module B',
+            write_scope: ['src/mod-b.mjs'],
+            context: 'Keep zero deps',
+            verification: 'node --test',
+            non_goals: 'Do not touch mod-a',
+          },
+        ],
+      };
+      await fsp.writeFile(specFile, JSON.stringify(spec, null, 2), 'utf8');
+
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [CLI_PATH, 'dispatch-batch', '--spec', specFile, '--cwd', tmpDir, '--dry-run'],
+        { env: { ...process.env, DOT_BRIDGE_AUTH_FILE: authFile } },
+      );
+
+      const summary = JSON.parse(stdout);
+      assert.equal(summary.ok, true);
+      assert.equal(summary.dry_run, true);
+      assert.equal(summary.batch_id, 'batch-dry-01');
+      assert.equal(summary.model_hint, 'Astra 6.3');
+      assert.equal(summary.total_tasks, 2);
+      assert.equal(summary.dispatches.length, 1);
+
+      const prompt = summary.dispatches[0].prompt;
+      assert.ok(prompt.includes('Astra 6.3'), 'prompt must reference Astra 6.3');
+      assert.ok(prompt.includes('mod-a'), 'prompt must list mod-a');
+      assert.ok(prompt.includes('mod-b'), 'prompt must list mod-b');
+      assert.ok(prompt.includes('.tmp'), 'prompt must specify atomic .tmp rename');
+      assert.ok(prompt.includes('ACK'), 'prompt must request concise ACK in main chat');
+
+      const batchPaths = getBatchPaths(tmpDir, 'batch-dry-01');
+      const manifest = JSON.parse(await fsp.readFile(batchPaths.manifestFile, 'utf8'));
+      assert.equal(manifest.batch_id, 'batch-dry-01');
+      assert.equal(manifest.model_hint, 'Astra 6.3');
+      assert.equal(manifest.tasks.length, 2);
+
+      const taskMd = await fsp.readFile(path.join(batchPaths.tasksDir, 'mod-a.md'), 'utf8');
+      assert.ok(taskMd.includes('## 1. 目标 (Goal)'));
+      assert.ok(taskMd.includes('## 2. 写边界 (Write Scope)'));
+      assert.ok(taskMd.includes('## 3. 上下文与不变量 (Context & Invariants)'));
+      assert.ok(taskMd.includes('## 4. 验收与验证预算 (Verification)'));
+      assert.ok(taskMd.includes('## 5. 非目标与原子回执契约 (Non-Goals & Atomic Receipt)'));
+      assert.ok(taskMd.includes(path.join(batchPaths.resultsDir, 'mod-a.json')));
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('watch-batch concurrent atomic receipt collection & timeout', () => {
+  it('collects 5 concurrent atomic receipts and completes cleanly', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-watch-5-'));
+    try {
+      const tasks = Array.from({ length: 5 }, (_, i) => ({
+        task_id: `worker-${i + 1}`,
+        goal: `Goal ${i + 1}`,
+        write_scope: [`src/w${i + 1}.mjs`],
+      }));
+      await dispatchBatch({
+        spec: { batch_id: 'parallel-5', tasks },
+        cwd: tmpDir,
+        dryRun: true,
+      });
+
+      const { resultsDir } = getBatchPaths(tmpDir, 'parallel-5');
+      const receivedEvents = [];
+
+      // Schedule 5 staggered concurrent atomic writes (.tmp -> rename)
+      tasks.forEach((t, idx) => {
+        setTimeout(async () => {
+          const target = path.join(resultsDir, `${t.task_id}.json`);
+          const tmp = `${target}.tmp`;
+          const payload = {
+            task_id: t.task_id,
+            status: 'COMPLETED',
+            files_changed: t.write_scope,
+            verification: { exit_code: 0 },
+            summary: `Finished ${t.task_id}`,
+          };
+          await fsp.writeFile(tmp, JSON.stringify(payload), 'utf8');
+          await fsp.rename(tmp, target);
+        }, 25 + idx * 15);
+      });
+
+      const final = await watchBatch({
+        batchId: 'parallel-5',
+        cwd: tmpDir,
+        timeoutMs: 5000,
+        pollMs: 100,
+        onReceipt: (ev) => receivedEvents.push(ev),
+      });
+
+      assert.equal(final.event, 'batch_complete');
+      assert.equal(final.total, 5);
+      assert.equal(final.completed, 5);
+      assert.equal(receivedEvents.length, 5);
+      for (const t of tasks) {
+        assert.equal(final.results[t.task_id]?.status, 'COMPLETED');
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles timeout with missing tasks, fallback-chat context, and CLI exit code 1', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-watch-timeout-'));
+    try {
+      await dispatchBatch({
+        spec: {
+          batch_id: 'timeout-01',
+          tasks: [
+            { task_id: 'done-1', goal: 'Done task', write_scope: ['src/d1.mjs'] },
+            { task_id: 'stuck-2', goal: 'Stuck task', write_scope: ['src/s2.mjs'] },
+          ],
+        },
+        cwd: tmpDir,
+        roomId: 'room-fallback',
+        dryRun: true,
+      });
+
+      const { resultsDir } = getBatchPaths(tmpDir, 'timeout-01');
+      const doneFile = path.join(resultsDir, 'done-1.json');
+      await fsp.writeFile(
+        doneFile,
+        JSON.stringify({
+          task_id: 'done-1',
+          status: 'COMPLETED',
+          files_changed: ['src/d1.mjs'],
+          verification: { exit_code: 0 },
+          summary: 'ok',
+        }),
+        'utf8',
+      );
+
+      // Test API watchBatch with fallbackChat
+      const timeoutRes = await watchBatch({
+        batchId: 'timeout-01',
+        cwd: tmpDir,
+        timeoutMs: 120,
+        pollMs: 40,
+        fallbackChat: true,
+        getMessagesFn: async (roomId) => [
+          {
+            id: 'm1',
+            created_at: new Date().toISOString(),
+            is_dot: true,
+            text: `Fallback status from ${roomId}: stuck-2 still running`,
+          },
+        ],
+      });
+
+      assert.equal(timeoutRes.event, 'batch_timeout');
+      assert.equal(timeoutRes.total, 2);
+      assert.equal(timeoutRes.completed, 1);
+      assert.deepEqual(timeoutRes.missing_task_ids, ['stuck-2']);
+      assert.equal(timeoutRes.fallback_chat?.length, 1);
+      assert.ok(timeoutRes.fallback_chat[0].messages[0].text.includes('stuck-2'));
+
+      // Test CLI watch-batch exits with code 1 and emits JSONL lines
+      let cliErr = null;
+      try {
+        await execFileAsync(process.execPath, [
+          CLI_PATH,
+          'watch-batch',
+          '--batch',
+          'timeout-01',
+          '--cwd',
+          tmpDir,
+          '--timeout',
+          '0.15',
+        ]);
+      } catch (err) {
+        cliErr = err;
+      }
+      assert.ok(cliErr, 'CLI watch-batch should exit non-zero on timeout');
+      assert.equal(cliErr.code, 1);
+      const lines = cliErr.stdout.trim().split(/\r?\n/).map((l) => JSON.parse(l));
+      assert.equal(lines[0].event, 'task_receipt');
+      assert.equal(lines[0].task_id, 'done-1');
+      assert.equal(lines[lines.length - 1].event, 'batch_timeout');
+      assert.deepEqual(lines[lines.length - 1].missing_task_ids, ['stuck-2']);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('stops watcher before fallbackChat so late receipts do not corrupt timeout payload', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-watch-race-'));
+    try {
+      await dispatchBatch({
+        spec: {
+          batch_id: 'race-01',
+          tasks: [
+            { task_id: 'done-1', goal: 'Done task', write_scope: ['src/d1.mjs'] },
+            { task_id: 'late-2', goal: 'Late task', write_scope: ['src/l2.mjs'] },
+          ],
+        },
+        cwd: tmpDir,
+        roomId: 'room-race',
+        dryRun: true,
+      });
+
+      const { resultsDir } = getBatchPaths(tmpDir, 'race-01');
+      const lateEvents = [];
+      const res = await watchBatch({
+        batchId: 'race-01',
+        cwd: tmpDir,
+        timeoutMs: 60,
+        pollMs: 20,
+        fallbackChat: true,
+        onReceipt: (ev) => lateEvents.push(ev),
+        getMessagesFn: async () => {
+          // Simulate a receipt arriving during fallbackChat network fetch
+          const target = path.join(resultsDir, 'late-2.json');
+          await fsp.writeFile(
+            target,
+            JSON.stringify({ task_id: 'late-2', status: 'COMPLETED' }),
+            'utf8',
+          );
+          await new Promise((r) => setTimeout(r, 60));
+          return [];
+        },
+      });
+
+      assert.equal(res.event, 'batch_timeout');
+      assert.equal(res.completed, 0);
+      assert.equal(Object.keys(res.results).length, 0);
+      assert.equal(lateEvents.length, 0);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('readReceiptWithRetry', () => {
+  it('reads a valid JSON receipt written atomically via .tmp -> rename', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-test-'));
+    try {
+      const receiptFile = path.join(tmpDir, 'task-42.json');
+      const tmpFile = `${receiptFile}.tmp`;
+      const expected = {
+        task_id: 'task-42',
+        status: 'COMPLETED',
+        changed_files: ['src/cli.mjs'],
+        verification: { command: 'npm test', exit_code: 0 },
+      };
+
+      await fsp.writeFile(tmpFile, JSON.stringify(expected, null, 2), 'utf8');
+      await fsp.rename(tmpFile, receiptFile);
+
+      const receipt = await readReceiptWithRetry(receiptFile, 3, 20);
+      assert.deepEqual(receipt, expected);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('retries until atomic rename completes', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-retry-'));
+    try {
+      const receiptFile = path.join(tmpDir, 'task-delayed.json');
+      const tmpFile = `${receiptFile}.tmp`;
+      const expected = { task_id: 'task-delayed', status: 'LOCAL_FIX_COMPLETED' };
+
+      setTimeout(async () => {
+        await fsp.writeFile(tmpFile, `${JSON.stringify(expected)}`, 'utf8');
+        await fsp.rename(tmpFile, receiptFile);
+      }, 40);
+
+      const receipt = await readReceiptWithRetry(receiptFile, 8, 25);
+      assert.deepEqual(receipt, expected);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('buildDispatchPrompt', () => {
+  it('includes taskId, taskFile, receiptFile, and RECEIPT_WRITTEN marker', () => {
+    const worktree = path.resolve(os.tmpdir(), 'dot-bridge-wt');
+    const taskId = 'feat-auth-01';
+    const taskFile = path.join(worktree, '.agent-bridge', 'tasks', `${taskId}.md`);
+    const receiptFile = path.join(worktree, '.agent-bridge', 'receipts', `${taskId}.json`);
+
+    const prompt = buildDispatchPrompt({ taskId, taskFile, receiptFile, worktree });
+
+    assert.ok(prompt.includes(taskId), 'prompt should include taskId');
+    assert.ok(prompt.includes(path.resolve(taskFile)), 'prompt should include taskFile');
+    assert.ok(prompt.includes(path.resolve(receiptFile)), 'prompt should include receiptFile');
+    assert.ok(
+      prompt.includes(`RECEIPT_WRITTEN:${taskId}`),
+      'prompt should include RECEIPT_WRITTEN marker with taskId',
+    );
+    assert.match(prompt, TERMINAL_RE);
+  });
+});
+
+describe('getBridgePaths validation', () => {
+  it('rejects path traversal and Windows-illegal taskId characters', () => {
+    const wt = path.resolve(os.tmpdir(), 'dot-bridge-validate');
+    for (const badId of ['../escape', 'sub/task', 'sub\\task', 'task:1', 'task*?', 'trailing.']) {
+      assert.throws(() => getBridgePaths(wt, badId), { code: 'INVALID_TASK_ID' });
+    }
+  });
+});
+
+describe('waitForTask cleanup', () => {
+  it('resolves when receipt appears atomically and cleans up watchers/timers', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-wait-'));
+    try {
+      const taskId = 'wait-clean-01';
+      const { receiptsDir, receiptFile } = getBridgePaths(tmpDir, taskId);
+      await fsp.mkdir(receiptsDir, { recursive: true });
+
+      const expected = { task_id: taskId, status: 'COMPLETED' };
+      setTimeout(async () => {
+        const tmpFile = `${receiptFile}.tmp`;
+        await fsp.writeFile(tmpFile, JSON.stringify(expected), 'utf8');
+        await fsp.rename(tmpFile, receiptFile);
+      }, 40);
+
+      const res = await waitForTask({
+        roomId: null,
+        worktree: tmpDir,
+        taskId,
+        timeoutMs: 3000,
+      });
+      assert.equal(res.bridge_state, 'ok');
+      assert.equal(res.protocol_status, 'COMPLETED');
+      assert.deepEqual(res.receipt, expected);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('JSONL compaction', () => {
+  it('truncates ASCII and UTF-8 strings without looping and respects byte budget with Windows paths', () => {
+    assert.ok(Buffer.byteLength(truncateUtf8('123456789012', 10), 'utf8') <= 10);
+    assert.ok(Buffer.byteLength(truncateUtf8('你好世界测试字符串很长很长', 12), 'utf8') <= 12);
+
+    const line = formatCompactJsonLine(
+      {
+        event: 'done',
+        bridge_state: 'ok',
+        task_id: 'task-win-path-01',
+        protocol_status: 'COMPLETED',
+        receipt_path:
+          'C:\\workspace\\example-repo\\very\\deep\\nested\\windows\\path\\with\\many\\backslashes\\.agent-bridge\\receipts\\task-win-path-01.json',
+        preview: '这是一段很长的中文进度预览文本'.repeat(20),
+      },
+      290,
+    );
+    assert.ok(Buffer.byteLength(line, 'utf8') <= 290);
+    assert.doesNotThrow(() => JSON.parse(line));
+  });
+});
+
+describe('per-account wave chunking (<= 6 per wave)', () => {
+  it('chunks 8 tasks on 1 account (maxConcurrency=5) into 5+3 waves and reflects plan in dry-run & manifest', async () => {
+    clearCooldown();
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-wave-5-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      await addAccount(
+        { name: 'solo', token: makeFutureJwt('acct-solo'), roomId: 'room-solo', maxConcurrency: 5 },
+        { authFile },
+      );
+
+      const tasks = Array.from({ length: 8 }, (_, i) => ({
+        task_id: `t${i + 1}`,
+        goal: `Goal ${i + 1}`,
+        write_scope: [`src/f${i + 1}.mjs`],
+      }));
+
+      const dryRes = await dispatchBatch({
+        spec: { batch_id: 'wave-dry-8', tasks },
+        cwd: tmpDir,
+        authFile,
+        dryRun: true,
+      });
+
+      assert.equal(dryRes.ok, true);
+      assert.equal(dryRes.dispatches.length, 2);
+      assert.equal(dryRes.dispatches[0].wave_index, 1);
+      assert.equal(dryRes.dispatches[0].wave_count, 2);
+      assert.deepEqual(dryRes.dispatches[0].task_ids, ['t1', 't2', 't3', 't4', 't5']);
+      assert.ok(dryRes.dispatches[0].prompt.includes('Wave 1/2'));
+      assert.equal(dryRes.dispatches[1].wave_index, 2);
+      assert.equal(dryRes.dispatches[1].wave_count, 2);
+      assert.deepEqual(dryRes.dispatches[1].task_ids, ['t6', 't7', 't8']);
+      assert.ok(dryRes.dispatches[1].prompt.includes('Wave 2/2'));
+
+      const { manifestFile } = getBatchPaths(tmpDir, 'wave-dry-8');
+      const manifest = JSON.parse(await fsp.readFile(manifestFile, 'utf8'));
+      assert.equal(manifest.accounts.length, 2);
+      assert.equal(manifest.accounts[0].wave_index, 1);
+      assert.equal(manifest.accounts[0].wave_count, 2);
+      assert.equal(manifest.accounts[1].wave_index, 2);
+      assert.equal(manifest.accounts[1].wave_count, 2);
+    } finally {
+      clearCooldown();
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('clamps maxConcurrency=10 to MAX_DOT_SUBAGENTS_PER_WAVE (6) and chunks 10 tasks into 6+4 waves', async () => {
+    clearCooldown();
+    assert.equal(MAX_DOT_SUBAGENTS_PER_WAVE, 6);
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-wave-6-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      await addAccount(
+        { name: 'big', token: makeFutureJwt('acct-big'), roomId: 'room-big', maxConcurrency: 10 },
+        { authFile },
+      );
+
+      const tasks = Array.from({ length: 10 }, (_, i) => ({
+        task_id: `k${i + 1}`,
+        goal: `Goal ${i + 1}`,
+        write_scope: [`src/k${i + 1}.mjs`],
+      }));
+
+      const sentWaves = [];
+      const res = await dispatchBatch({
+        spec: { batch_id: 'wave-clamp-10', tasks },
+        cwd: tmpDir,
+        authFile,
+        sendFn: async (roomId, prompt, opts) => {
+          sentWaves.push({ roomId, account: opts.account, prompt });
+          return { id: `m-${sentWaves.length}`, created_at: new Date().toISOString() };
+        },
+      });
+
+      assert.equal(res.dispatches.length, 2);
+      assert.equal(sentWaves.length, 2);
+      assert.equal(res.dispatches[0].task_ids.length, 6);
+      assert.equal(res.dispatches[1].task_ids.length, 4);
+      assert.equal(res.dispatches[0].wave_index, 1);
+      assert.equal(res.dispatches[0].wave_count, 2);
+      assert.equal(res.dispatches[1].wave_index, 2);
+      assert.equal(res.dispatches[1].wave_count, 2);
+    } finally {
+      clearCooldown();
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails over mid-wave on 429 and reassigns all remaining unsent waves chunked by target waveSize', async () => {
+    clearCooldown();
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-wave-failover-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      await addAccount(
+        { name: 'a1', token: makeFutureJwt('acct-a1'), roomId: 'room-a1', maxConcurrency: 3 },
+        { authFile },
+      );
+      await addAccount(
+        { name: 'a2', token: makeFutureJwt('acct-a2'), roomId: 'room-a2', maxConcurrency: 4 },
+        { authFile },
+      );
+
+      // Pin 7 tasks to a1 (waves: 3 + 3 + 1), fail a1 on wave 2 with 429 -> remaining 4 tasks move to a2 (waveSize=4 -> 1 wave)
+      const tasks = Array.from({ length: 7 }, (_, i) => ({
+        task_id: `wf${i + 1}`,
+        goal: `Goal ${i + 1}`,
+        account: 'a1',
+        write_scope: [`src/wf${i + 1}.mjs`],
+      }));
+
+      let a1Calls = 0;
+      const sendFn = async (_roomId, _prompt, opts) => {
+        if (opts.account === 'a1') {
+          a1Calls++;
+          if (a1Calls === 2) {
+            const err = new Error('Rate limited on wave 2');
+            err.status = 429;
+            err.code = 'RATE_LIMITED';
+            throw err;
+          }
+        }
+        return { id: `msg-${opts.account}-${a1Calls}`, created_at: new Date().toISOString() };
+      };
+
+      const res = await dispatchBatch({
+        spec: { batch_id: 'wave-mid-failover', tasks },
+        cwd: tmpDir,
+        authFile,
+        sendFn,
+      });
+
+      assert.equal(res.ok, true);
+      assert.equal(res.dispatches.length, 2);
+      const dA1 = res.dispatches.filter((d) => d.account === 'a1');
+      const dA2 = res.dispatches.filter((d) => d.account === 'a2');
+      assert.equal(dA1.length, 1);
+      assert.deepEqual(dA1[0].task_ids, ['wf1', 'wf2', 'wf3']);
+      assert.equal(dA1[0].wave_index, 1);
+      assert.equal(dA1[0].wave_count, 1);
+      assert.equal(dA2.length, 1);
+      assert.deepEqual(dA2[0].task_ids, ['wf4', 'wf5', 'wf6', 'wf7']);
+      assert.equal(dA2[0].wave_index, 1);
+      assert.equal(dA2[0].wave_count, 1);
+    } finally {
+      clearCooldown();
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('addAccount room_id auto-binding', () => {
+  it('auto-binds first active Dot room_id when --room is omitted', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-autobind-ok-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      const calls = [];
+      const summary = await addAccount(
+        { name: 'auto1', token: makeFutureJwt('acct-auto1') },
+        {
+          authFile,
+          listDotsFn: async (args) => {
+            calls.push(args);
+            return [
+              { dot_id: 'd1', name: 'Paused Dot', room_id: 'room-paused', status: 'paused' },
+              { dot_id: 'd2', name: 'Active Dot', room_id: 'room-active-1', status: 'active' },
+            ];
+          },
+        },
+      );
+
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].account, 'auto1');
+      assert.equal(calls[0].limit, 5);
+      assert.equal(summary.roomId, 'room-active-1');
+      assert.equal(summary.roomAutoBound, true);
+      assert.equal(summary.roomAutoBindWarning, undefined);
+
+      const persisted = loadAuthStore({ authFile });
+      assert.equal(persisted.accounts.auto1.roomId, 'room-active-1');
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips auto-bind when explicit --room is provided', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-autobind-skip-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      let called = false;
+      const summary = await addAccount(
+        { name: 'explicit1', token: makeFutureJwt('acct-exp1'), roomId: 'room-manual' },
+        {
+          authFile,
+          listDotsFn: async () => {
+            called = true;
+            return [{ dot_id: 'd1', room_id: 'room-other', status: 'active' }];
+          },
+        },
+      );
+
+      assert.equal(called, false);
+      assert.equal(summary.roomId, 'room-manual');
+      assert.equal(summary.roomAutoBound, undefined);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('degrades gracefully with roomAutoBindWarning when listDots fails', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-autobind-err-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      const summary = await addAccount(
+        { name: 'offline1', token: makeFutureJwt('acct-off1') },
+        {
+          authFile,
+          listDotsFn: async () => {
+            throw new Error('ECONNREFUSED network offline');
+          },
+        },
+      );
+
+      assert.equal(summary['name'], 'offline1');
+      assert.equal(summary.roomId, null);
+      assert.equal(summary.roomAutoBound, undefined);
+      assert.ok(summary.roomAutoBindWarning?.includes('ECONNREFUSED'));
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('redacts secrets in roomAutoBindWarning and survives malformed listDots responses', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-autobind-hardened-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      const secretJwt = makeFutureJwt('acct-secret-leak');
+      const warnSummary = await addAccount(
+        { name: 'leaktest', token: secretJwt },
+        {
+          authFile,
+          listDotsFn: async () => {
+            throw new Error(`Upstream failed with Authorization: Bearer ${secretJwt}`);
+          },
+        },
+      );
+      assert.equal(warnSummary.roomId, null);
+      assert.ok(warnSummary.roomAutoBindWarning?.includes('[REDACTED]'));
+      assert.equal(warnSummary.roomAutoBindWarning?.includes(secretJwt), false);
+
+      const malformedSummary = await addAccount(
+        { name: 'malformed1', token: makeFutureJwt('acct-malformed') },
+        {
+          authFile,
+          listDotsFn: async () => [
+            null,
+            'bad-entry',
+            { room_id: 12345, status: 'active' },
+            { room_id: 'room-survived', status: Object.create(null) },
+          ],
+        },
+      );
+      assert.equal(malformedSummary.roomId, 'room-survived');
+      assert.equal(malformedSummary.roomAutoBound, true);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('watchBatch early-abort on Dot chat refusal', () => {
+  it('aborts quickly with batch_refused when Dot refuses upfront', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-refusal-abort-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      await addAccount(
+        { name: 'acc1', token: makeFutureJwt('acct-r1'), roomId: 'room-r1', maxConcurrency: 5 },
+        { authFile },
+      );
+
+      const nowMs = new Date().getTime();
+      const dispatchIso = new Date(nowMs - 5000).toISOString();
+      await dispatchBatch({
+        spec: {
+          batch_id: 'refusal-01',
+          tasks: [
+            { task_id: 'r1', goal: 'Task 1', write_scope: ['src/r1.mjs'] },
+            { task_id: 'r2', goal: 'Task 2', write_scope: ['src/r2.mjs'] },
+          ],
+        },
+        cwd: tmpDir,
+        authFile,
+        sendFn: async () => ({ id: 'sent-1', created_at: dispatchIso }),
+      });
+
+      const afterIso = new Date(nowMs - 1000).toISOString();
+      assert.match('未派发子代理，无法验证 8 路并发。', REFUSAL_RE);
+
+      const res = await watchBatch({
+        batchId: 'refusal-01',
+        cwd: tmpDir,
+        timeoutMs: 10000,
+        pollMs: 50,
+        fallbackChat: true,
+        chatCheckIntervalMs: 40,
+        getMessagesFn: async () => [
+          {
+            id: 'dot-refuse-1',
+            created_at: afterIso,
+            fromDot: true,
+            text: '本轮未启动子代理，无法执行该并发批次。',
+          },
+        ],
+      });
+
+      assert.equal(res.event, 'batch_refused');
+      assert.equal(res.batch_id, 'refusal-01');
+      assert.equal(res['total'], 2);
+      assert.equal(res.completed, 0);
+      assert.deepEqual(res.missing, ['r1', 'r2']);
+      assert.equal(res.refusals.length, 1);
+      assert.equal(res.refusals[0].account, 'acc1');
+      assert.ok(res.refusals[0].text.includes('未启动'));
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores pre-dispatch refusal messages and normal completion ACKs', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-refusal-ignore-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      await addAccount(
+        { name: 'acc1', token: makeFutureJwt('acct-r2'), roomId: 'room-r2', maxConcurrency: 5 },
+        { authFile },
+      );
+
+      const dispatchMs = new Date().getTime();
+      const dispatchIso = new Date(dispatchMs).toISOString();
+      await dispatchBatch({
+        spec: {
+          batch_id: 'refusal-ignore-01',
+          tasks: [{ task_id: 'ok1', goal: 'Task 1', write_scope: ['src/ok1.mjs'] }],
+        },
+        cwd: tmpDir,
+        authFile,
+        sendFn: async () => ({ id: 'sent-2', created_at: dispatchIso }),
+      });
+
+      const { resultsDir } = getBatchPaths(tmpDir, 'refusal-ignore-01');
+      setTimeout(async () => {
+        const target = path.join(resultsDir, 'ok1.json');
+        await fsp.writeFile(
+          target,
+          JSON.stringify({ task_id: 'ok1', status: 'COMPLETED' }),
+          'utf8',
+        );
+      }, 140);
+
+      const res = await watchBatch({
+        batchId: 'refusal-ignore-01',
+        cwd: tmpDir,
+        timeoutMs: 3000,
+        pollMs: 30,
+        checkChatRefusal: true,
+        chatCheckIntervalMs: 30,
+        getMessagesFn: async () => [
+          {
+            id: 'old-refusal',
+            created_at: new Date(dispatchMs - 10000).toISOString(),
+            is_dot: true,
+            text: '旧消息：拒绝执行',
+          },
+          {
+            id: 'normal-ack',
+            created_at: new Date(dispatchMs + 1000).toISOString(),
+            is_dot: true,
+            text: 'ACK，已完成（未启动额外工具）',
+          },
+        ],
+      });
+
+      assert.equal(res.event, 'batch_complete');
+      assert.equal(res.completed, 1);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not false-abort when receipts already exist on disk', async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-refusal-exists-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      await addAccount(
+        { name: 'acc1', token: makeFutureJwt('acct-r3'), roomId: 'room-r3', maxConcurrency: 5 },
+        { authFile },
+      );
+
+      const dispatchIso = new Date(new Date().getTime() - 5000).toISOString();
+      await dispatchBatch({
+        spec: {
+          batch_id: 'refusal-exists-01',
+          tasks: [{ task_id: 'e1', goal: 'Task 1', write_scope: ['src/e1.mjs'] }],
+        },
+        cwd: tmpDir,
+        authFile,
+        sendFn: async () => ({ id: 'sent-3', created_at: dispatchIso }),
+      });
+
+      const { resultsDir } = getBatchPaths(tmpDir, 'refusal-exists-01');
+      await fsp.writeFile(
+        path.join(resultsDir, 'e1.json'),
+        JSON.stringify({ task_id: 'e1', status: 'COMPLETED' }),
+        'utf8',
+      );
+
+      const res = await watchBatch({
+        batchId: 'refusal-exists-01',
+        cwd: tmpDir,
+        timeoutMs: 3000,
+        pollMs: 30,
+        fallbackChat: true,
+        chatCheckIntervalMs: 20,
+        getMessagesFn: async () => [
+          {
+            id: 'late-refusal',
+            created_at: new Date().toISOString(),
+            fromDot: true,
+            text: 'cannot dispatch',
+          },
+        ],
+      });
+
+      assert.equal(res.event, 'batch_complete');
+      assert.equal(res.completed, 1);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not false-trigger on normal Dot messages or in-flight refusal checks after completion', async () => {
+    assert.doesNotMatch('Docker 未启动，已改用离线单测验证。', REFUSAL_RE);
+    assert.doesNotMatch('已派发子代理，未启动额外后台服务。', REFUSAL_RE);
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-refusal-safe-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      await addAccount(
+        { name: 'acc1', token: makeFutureJwt('acct-r4'), roomId: 'room-r4', maxConcurrency: 5 },
+        { authFile },
+      );
+
+      const dispatchMs = Date.now();
+      await dispatchBatch({
+        spec: {
+          batch_id: 'refusal-safe-01',
+          tasks: [{ task_id: 's1', goal: 'Single task', write_scope: ['src/s1.mjs'] }],
+        },
+        cwd: tmpDir,
+        authFile,
+        sendFn: async () => ({ id: 'sent-4', created_at: new Date(dispatchMs).toISOString() }),
+      });
+
+      const { resultsDir } = getBatchPaths(tmpDir, 'refusal-safe-01');
+      let abortedSignalSeen = false;
+      let pollCount = 0;
+
+      setTimeout(async () => {
+        await fsp.writeFile(
+          path.join(resultsDir, 's1.json'),
+          JSON.stringify({ task_id: 's1', status: 'COMPLETED' }),
+          'utf8',
+        );
+      }, 110);
+
+      const res = await watchBatch({
+        batchId: 'refusal-safe-01',
+        cwd: tmpDir,
+        timeoutMs: 3000,
+        pollMs: 25,
+        fallbackChat: true,
+        chatCheckIntervalMs: 25,
+        getMessagesFn: async (_roomId, _limit, opts) => {
+          pollCount++;
+          if (pollCount === 1) {
+            return [
+              {
+                id: 'direct-ack',
+                created_at: new Date(dispatchMs + 500).toISOString(),
+                is_dot: true,
+                text: 'ACK，按单任务规则直接执行，未启动子代理。',
+              },
+            ];
+          }
+          // Second poll stays in-flight while receipt lands; verify cleanup aborts signal and ignores late refusal
+          await new Promise((resolve) => {
+            const t = setTimeout(resolve, 150);
+            opts?.signal?.addEventListener(
+              'abort',
+              () => {
+                abortedSignalSeen = true;
+                clearTimeout(t);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          return [
+            {
+              id: 'late-inflight-refusal',
+              created_at: new Date(dispatchMs + 1000).toISOString(),
+              is_dot: true,
+              text: 'cannot dispatch',
+            },
+          ];
+        },
+      });
+
+      assert.equal(res.event, 'batch_complete');
+      assert.equal(res.completed, 1);
+      assert.equal(abortedSignalSeen, true);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

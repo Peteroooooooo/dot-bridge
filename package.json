@@ -1,0 +1,11 @@
+{
+  "name": "dot-bridge",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "dot-bridge": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/bridge.test.mjs"
+  }
+}

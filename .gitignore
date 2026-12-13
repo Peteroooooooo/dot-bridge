@@ -1,0 +1,6 @@
+.secrets/
+*.db
+*.db-wal
+*.db-shm
+.agent-bridge/
+node_modules/

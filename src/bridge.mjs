@@ -1,0 +1,1285 @@
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import { sendMessage, getMessages } from './client.mjs';
+import {
+  buildAccountStates,
+  selectAccountsForTasks,
+  markCooldown,
+} from './pool.mjs';
+
+export const TERMINAL_RE =
+  /(?:RECEIPT_WRITTEN|PLAN_DEVIATION|BLOCKED|NEEDS_CLARIFICATION)(?::[\w-]+)?/;
+
+export const REFUSAL_RE =
+  /(?:未启动(?:任何)?(?:子代理|任务|批次|并发|执行)|未派发(?:任何)?(?:子代理|任务|批次|并发)|无法执行|拒绝执行|无法验证\s*\d+\s*路并发|cannot\s+dispatch|refused\s+to\s+start)/i;
+
+export const MAX_DOT_SUBAGENTS_PER_WAVE = 6;
+
+const RETRYABLE_FS_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOENT']);
+const RECEIPT_POLL_MS = 3000;
+const BATCH_WATCH_POLL_MS = 1000;
+const DEFAULT_CHAT_CHECK_INTERVAL_MS = 15000;
+const DEFAULT_MODEL_HINT = 'Astra 6.3';
+const INVALID_TASK_ID_RE = /[<>:"/\\|?*\x00-\x1f]/;
+
+function isPositiveAckMessage(text) {
+  return (
+    /\bACK\b/i.test(text) &&
+    /(?:已完成|已启动|已派发|正在执行|开始执行|直接执行|\bCOMPLETED\b|\bSTARTED\b|\bRUNNING\b)/i.test(text)
+  );
+}
+
+function isFromDotMessage(msg) {
+  return Boolean(msg?.is_dot || msg?.fromDot);
+}
+
+function computeWaveSize(accountState) {
+  const raw = Number(accountState?.maxConcurrency);
+  const base = Number.isInteger(raw) && raw > 0 ? raw : 5;
+  return Math.min(Math.max(1, base), MAX_DOT_SUBAGENTS_PER_WAVE);
+}
+
+function chunkIntoWaves(items, waveSize) {
+  const size = Math.max(1, waveSize);
+  const waves = [];
+  for (let i = 0; i < items.length; i += size) {
+    waves.push(items.slice(i, i + size));
+  }
+  return waves;
+}
+
+function validateTaskId(taskId) {
+  const id = String(taskId ?? '');
+  if (
+    !id ||
+    id === '.' ||
+    id === '..' ||
+    id.includes('..') ||
+    INVALID_TASK_ID_RE.test(id) ||
+    /[. ]$/.test(id)
+  ) {
+    const err = new Error(
+      `Invalid taskId "${id}": must be a safe single filename component without path separators or Windows-illegal characters`,
+    );
+    err.code = 'INVALID_TASK_ID';
+    throw err;
+  }
+  return id;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isAfterIso(candidateIso, afterIso) {
+  if (!afterIso) return true;
+  if (!candidateIso) return false;
+  const candMs = Date.parse(candidateIso);
+  const afterMs = Date.parse(afterIso);
+  if (Number.isFinite(candMs) && Number.isFinite(afterMs)) {
+    return candMs > afterMs;
+  }
+  return String(candidateIso) > String(afterIso);
+}
+
+function extractMessageText(msg) {
+  if (!msg) return '';
+  if (typeof msg.text === 'string') return msg.text;
+  if (typeof msg.content === 'string') return msg.content;
+  if (typeof msg.body === 'string') return msg.body;
+  return '';
+}
+
+function emitEvent(onEvent, event) {
+  if (typeof onEvent !== 'function') return;
+  try {
+    onEvent(event);
+  } catch {
+    // Never let observer errors break watchers.
+  }
+}
+
+async function ensureGitignoreHasBridge(worktree) {
+  const gitignorePath = path.join(path.resolve(worktree), '.gitignore');
+  try {
+    const content = await fsp.readFile(gitignorePath, 'utf8');
+    const hasEntry = content
+      .split(/\r?\n/)
+      .some((line) => /^\s*\/?\.agent-bridge\/?\s*$/.test(line));
+    if (!hasEntry) {
+      const prefix = content.length > 0 && !content.endsWith('\n') ? '\n' : '';
+      await fsp.appendFile(gitignorePath, `${prefix}.agent-bridge/\n`, 'utf8');
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+}
+
+export function getBridgePaths(worktree, taskId) {
+  const root = path.resolve(worktree, '.agent-bridge');
+  const tasksDir = path.join(root, 'tasks');
+  const receiptsDir = path.join(root, 'receipts');
+  const evidenceDir = path.join(root, 'evidence');
+  const id = taskId != null && taskId !== '' ? validateTaskId(taskId) : null;
+  const taskFile = id ? path.join(tasksDir, `${id}.md`) : null;
+  const receiptFile = id ? path.join(receiptsDir, `${id}.json`) : null;
+  return { root, tasksDir, receiptsDir, evidenceDir, taskFile, receiptFile };
+}
+
+export async function ensureBridgeDirs(worktree, { updateGitignore = true } = {}) {
+  const paths = getBridgePaths(worktree);
+  await fsp.mkdir(paths.tasksDir, { recursive: true });
+  await fsp.mkdir(paths.receiptsDir, { recursive: true });
+  await fsp.mkdir(paths.evidenceDir, { recursive: true });
+
+  if (updateGitignore) {
+    await ensureGitignoreHasBridge(worktree);
+  }
+
+  return paths;
+}
+
+export function getBatchPaths(cwd, batchId) {
+  const safeBatchId = validateTaskId(batchId);
+  const root = path.resolve(cwd, '.agent-bridge');
+  const batchesDir = path.join(root, 'batches');
+  const batchDir = path.join(batchesDir, safeBatchId);
+  const tasksDir = path.join(batchDir, 'tasks');
+  const manifestFile = path.join(batchDir, 'manifest.json');
+  const resultsDir = path.join(root, 'results', safeBatchId);
+  return { root, batchesDir, batchDir, tasksDir, manifestFile, resultsDir };
+}
+
+export async function readReceiptWithRetry(receiptFile, retries = 5, delayMs = 60) {
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      const raw = await fsp.readFile(receiptFile, 'utf8');
+      const cleaned = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
+      const parsed = JSON.parse(cleaned);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new SyntaxError('Receipt JSON must be an object');
+      }
+      return parsed;
+    } catch (err) {
+      lastErr = err;
+      const retryable =
+        err instanceof SyntaxError || RETRYABLE_FS_CODES.has(err?.code);
+      if (!retryable || attempt === retries) {
+        throw err;
+      }
+      await sleep(delayMs);
+    }
+  }
+  throw lastErr;
+}
+
+export function buildDispatchPrompt({ taskId, taskFile, receiptFile, worktree }) {
+  const derived = worktree && taskId ? getBridgePaths(worktree, taskId) : null;
+  const absTaskFile = path.resolve(taskFile || derived?.taskFile || '');
+  const absReceiptFile = path.resolve(receiptFile || derived?.receiptFile || '');
+  return [
+    `请读取任务单 ${absTaskFile}（task_id: ${taskId}），严格在其写边界与验证预算内执行。`,
+    `完成后请原子写入 JSON 回执（先写 .tmp 再 rename）到 ${absReceiptFile}（status 取 COMPLETED|LOCAL_FIX_COMPLETED|PLAN_DEVIATION|BLOCKED）。`,
+    `最后在聊天回复末尾输出终态标记：RECEIPT_WRITTEN:${taskId}（若遇偏离/阻塞/需澄清，则输出 PLAN_DEVIATION:${taskId} / BLOCKED:${taskId} / NEEDS_CLARIFICATION:${taskId}）。`,
+  ].join('\n');
+}
+
+function normalizeScopePath(rawPath, { cwd, caseInsensitive } = {}) {
+  const trimmed = String(rawPath ?? '').trim();
+  if (!trimmed) return '';
+
+  const isUnc = trimmed.startsWith('\\\\') || trimmed.startsWith('//');
+  const isWinAbs = /^[a-zA-Z]:[\\/]/.test(trimmed) || isUnc;
+  const isPosixAbs = trimmed.startsWith('/') && !isUnc;
+  let combined = trimmed;
+  if (cwd && !isWinAbs && !isPosixAbs) {
+    combined = path.resolve(cwd, trimmed);
+  }
+
+  let normalized = combined.replace(/\\/g, '/');
+  // Strip trailing directory-glob suffixes (e.g. "src/**" or "src/*") so directory globs overlap with child paths.
+  normalized = normalized.replace(/(?:\/\*+)+$/, '');
+  if (!normalized && combined.trim()) {
+    normalized = '.';
+  }
+
+  if (/^[a-zA-Z]:/.test(normalized)) {
+    const drive = normalized.slice(0, 2);
+    const rest = path.posix.normalize(normalized.slice(2) || '/');
+    normalized = `${drive}${rest.startsWith('/') ? rest : `/${rest}`}`;
+  } else if (isUnc || normalized.startsWith('//')) {
+    const rest = path.posix.normalize(normalized.replace(/^\/+/, '/'));
+    normalized = `/${rest}`;
+  } else {
+    normalized = path.posix.normalize(normalized);
+  }
+
+  if (normalized.length > 1 && !/^[a-zA-Z]:\/$/.test(normalized) && normalized !== '//') {
+    normalized = normalized.replace(/\/+$/, '');
+  }
+
+  const useCaseInsensitive =
+    caseInsensitive ?? (process.platform === 'win32' || /^[a-zA-Z]:/.test(normalized) || isUnc);
+  return useCaseInsensitive ? normalized.toLowerCase() : normalized;
+}
+
+function isRelativeWithinRoot(p) {
+  return Boolean(p) && !p.startsWith('/') && !/^[a-zA-Z]:\//.test(p) && p !== '..' && !p.startsWith('../');
+}
+
+function pathsOverlap(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  if (a === '.' && isRelativeWithinRoot(b)) return true;
+  if (b === '.' && isRelativeWithinRoot(a)) return true;
+  const prefixA = a.endsWith('/') ? a : `${a}/`;
+  const prefixB = b.endsWith('/') ? b : `${b}/`;
+  return b.startsWith(prefixA) || a.startsWith(prefixB);
+}
+
+export function validateDisjointWriteScopes(tasks, opts = {}) {
+  if (!Array.isArray(tasks)) return { ok: true, scopes: [] };
+
+  const entries = [];
+  for (let taskIdx = 0; taskIdx < tasks.length; taskIdx++) {
+    const task = tasks[taskIdx];
+    const taskId = String(task?.task_id ?? '(unknown)');
+    const rawScopes = Array.isArray(task?.write_scope)
+      ? task.write_scope
+      : typeof task?.write_scope === 'string' && task.write_scope.trim()
+        ? [task.write_scope]
+        : [];
+    for (const raw of rawScopes) {
+      const normalized = normalizeScopePath(raw, opts);
+      if (!normalized) continue;
+      entries.push({ taskIdx, taskId, raw: String(raw), normalized });
+    }
+  }
+
+  const conflicts = [];
+  for (let i = 0; i < entries.length; i++) {
+    for (let j = i + 1; j < entries.length; j++) {
+      const left = entries[i];
+      const right = entries[j];
+      if (left.taskIdx === right.taskIdx) continue;
+      if (pathsOverlap(left.normalized, right.normalized)) {
+        conflicts.push({
+          taskA: left.taskId,
+          pathA: left.raw,
+          taskB: right.taskId,
+          pathB: right.raw,
+        });
+      }
+    }
+  }
+
+  if (conflicts.length > 0) {
+    const summary = conflicts
+      .map((c) => `${c.taskA}(${c.pathA}) <-> ${c.taskB}(${c.pathB})`)
+      .join('; ');
+    const err = new Error(`Overlapping write_scope across batch tasks: ${summary}`);
+    err.code = 'WRITE_SCOPE_CONFLICT';
+    err.conflicts = conflicts;
+    throw err;
+  }
+
+  return { ok: true, scopes: entries };
+}
+
+function formatListOrText(value, emptyFallback = '(none)') {
+  if (Array.isArray(value)) {
+    if (value.length === 0) return `- ${emptyFallback}`;
+    return value.map((item) => `- ${String(item)}`).join('\n');
+  }
+  if (typeof value === 'string' && value.trim()) {
+    return value.trim();
+  }
+  return emptyFallback;
+}
+
+export function renderTaskContractMarkdown(task, { batchId, modelHint, receiptFile }) {
+  const scopes = Array.isArray(task.write_scope)
+    ? task.write_scope
+    : task.write_scope
+      ? [task.write_scope]
+      : [];
+
+  return [
+    `# Task Contract: ${task.task_id}${task.title ? ` — ${task.title}` : ''}`,
+    '',
+    `> Batch: \`${batchId}\` | Model Hint: \`${modelHint}\``,
+    '> 声明：本任务单中的规划与路径描述均为待真实代码验证的假设，请以代码库现状与实际运行结果为唯一事实。',
+    '',
+    '## 1. 目标 (Goal)',
+    formatListOrText(task.goal, 'Complete the assigned task.'),
+    '',
+    '## 2. 写边界 (Write Scope)',
+    '仅允许在以下路径内修改或新建文件，严禁越界触碰其他任务文件：',
+    formatListOrText(scopes, '(read-only)'),
+    '',
+    '## 3. 上下文与不变量 (Context & Invariants)',
+    formatListOrText(task.context, '遵循代码库既有约定与接口不变量。'),
+    '',
+    '## 4. 验收与验证预算 (Verification)',
+    formatListOrText(task.verification, '运行相关构建与单测并确认退出码为 0。'),
+    '',
+    '## 5. 非目标与原子回执契约 (Non-Goals & Atomic Receipt)',
+    '### 非目标',
+    formatListOrText(task.non_goals, '不做范围外的顺手重构或额外抽象。'),
+    '',
+    '### 原子回执要求',
+    `完成后必须以原子方式（先写 \`${receiptFile}.tmp\`，再 rename 为最终文件）将 JSON 回执写入：`,
+    `\`${receiptFile}\``,
+    '',
+    '回执 JSON 必须包含字段：`task_id`, `status` (`COMPLETED` | `LOCAL_FIX_COMPLETED` | `PLAN_DEVIATION` | `BLOCKED`), `files_changed`, `verification`, `summary`。',
+    '',
+  ].join('\n');
+}
+
+export function buildBatchDispatchPrompt({
+  batchId,
+  modelHint = DEFAULT_MODEL_HINT,
+  tasks = [],
+  waveIndex,
+  waveCount,
+}) {
+  const isSingle = tasks.length === 1;
+  const waveTag =
+    Number.isInteger(waveIndex) && Number.isInteger(waveCount) && waveCount > 1
+      ? ` | Wave ${waveIndex}/${waveCount}`
+      : '';
+  const lines = [
+    `[Batch Dispatch: ${batchId}${waveTag}]`,
+    isSingle
+      ? `Please use **${modelHint}** to execute the single task below directly (do NOT spawn a subagent for a 1-task batch).`
+      : `Please use **${modelHint}** to spawn ${tasks.length} parallel subagents (one per task_id below).`,
+    '',
+    isSingle ? 'Rules:' : 'Rules for EVERY subagent:',
+    '1. Read the local task contract file at the exact absolute path listed below.',
+    '2. Execute strictly within its declared `write_scope` (do not touch files outside write_scope).',
+    '3. Atomically write its JSON receipt (write `<receipt_path>.tmp` then rename to `<receipt_path>`) with fields: `task_id`, `status`, `files_changed`, `verification`, `summary`.',
+    '',
+    'Tasks:',
+  ];
+
+  for (const t of tasks) {
+    lines.push(
+      `- ${t.task_id}: task_file="${t.task_file}" | receipt_file="${t.receipt_file}"`,
+    );
+  }
+
+  lines.push(
+    '',
+    isSingle
+      ? 'Main chat output rule: Do NOT dump long results or diffs in main chat. Once finished, reply only with a brief `ACK` or 1-line status.'
+      : 'Main chat output rule: Do NOT dump long results or diffs in main chat. Once subagents are launched (or finished), reply only with a brief `ACK` or 1-line status.',
+  );
+
+  return lines.join('\n');
+}
+
+export async function dispatchBatch({
+  spec,
+  cwd = process.cwd(),
+  accounts,
+  roomId,
+  dryRun = false,
+  authFile,
+  sendFn = sendMessage,
+} = {}) {
+  if (!spec || typeof spec !== 'object' || !Array.isArray(spec.tasks) || spec.tasks.length === 0) {
+    const err = new Error('Batch spec must include a non-empty "tasks" array.');
+    err.code = 'INVALID_BATCH_SPEC';
+    throw err;
+  }
+
+  const resolvedCwd = path.resolve(cwd);
+  const batchId = validateTaskId(spec.batch_id || `batch-${Date.now()}`);
+  const modelHint =
+    typeof spec.model_hint === 'string' && spec.model_hint.trim()
+      ? spec.model_hint.trim()
+      : DEFAULT_MODEL_HINT;
+
+  const seenTaskIds = new Set();
+  for (const task of spec.tasks) {
+    const id = validateTaskId(task?.task_id);
+    const idKey = id.toLowerCase();
+    if (seenTaskIds.has(idKey)) {
+      const err = new Error(`Duplicate task_id "${id}" in batch "${batchId}".`);
+      err.code = 'DUPLICATE_TASK_ID';
+      throw err;
+    }
+    seenTaskIds.add(idKey);
+  }
+
+  validateDisjointWriteScopes(spec.tasks, { cwd: resolvedCwd });
+
+  const batchPaths = getBatchPaths(resolvedCwd, batchId);
+  await fsp.mkdir(batchPaths.tasksDir, { recursive: true });
+  await fsp.mkdir(batchPaths.resultsDir, { recursive: true });
+  await ensureGitignoreHasBridge(resolvedCwd);
+
+  const enrichedTasks = [];
+  for (const task of spec.tasks) {
+    const taskId = validateTaskId(task.task_id);
+    const taskFile = path.join(batchPaths.tasksDir, `${taskId}.md`);
+    const receiptFile = path.join(batchPaths.resultsDir, `${taskId}.json`);
+    const md = renderTaskContractMarkdown(task, { batchId, modelHint, receiptFile });
+    await fsp.writeFile(taskFile, md, 'utf8');
+    enrichedTasks.push({
+      ...task,
+      task_id: taskId,
+      task_file: taskFile,
+      receipt_file: receiptFile,
+    });
+  }
+
+  let accountStates = buildAccountStates({ accounts, authFile });
+  if (accountStates.length === 0 && dryRun) {
+    const names = Array.isArray(accounts) && accounts.length > 0 ? accounts : ['default'];
+    accountStates = names.map((name) => ({
+      name,
+      accountId: null,
+      roomId: roomId ?? null,
+      expiresAt: null,
+      isExpired: false,
+      maxConcurrency: 5,
+      cooldownUntil: null,
+      inFlight: 0,
+    }));
+  }
+
+  const stateByName = new Map(accountStates.map((st) => [st.name, st]));
+  const initialAssignment = selectAccountsForTasks(enrichedTasks, accountStates);
+
+  const dispatches = [];
+  const pendingQueue = Array.from(initialAssignment.entries()).map(([accountName, tasks]) => {
+    const st = stateByName.get(accountName);
+    if (st) st.inFlight = (st.inFlight ?? 0) + tasks.length;
+    return { accountName, tasks };
+  });
+
+  while (pendingQueue.length > 0) {
+    const { accountName, tasks } = pendingQueue.shift();
+    if (!Array.isArray(tasks) || tasks.length === 0) continue;
+
+    const state = stateByName.get(accountName);
+    const targetRoomId = roomId || state?.roomId || null;
+    const waveSize = computeWaveSize(state);
+    const waves = chunkIntoWaves(tasks, waveSize);
+
+    if (dryRun) {
+      for (let w = 0; w < waves.length; w++) {
+        const waveTasks = waves[w];
+        const prompt = buildBatchDispatchPrompt({
+          batchId,
+          modelHint,
+          tasks: waveTasks,
+          waveIndex: w + 1,
+          waveCount: waves.length,
+        });
+        dispatches.push({
+          account: accountName,
+          room_id: targetRoomId,
+          wave_index: w + 1,
+          wave_count: waves.length,
+          task_ids: waveTasks.map((t) => t.task_id),
+          message_id: null,
+          created_at: null,
+          prompt,
+        });
+      }
+      continue;
+    }
+
+    if (!targetRoomId) {
+      const err = new Error(
+        `No room_id configured for account "${accountName}". Pass --room or configure roomId on the account.`,
+      );
+      err.code = 'MISSING_ROOM_ID';
+      throw err;
+    }
+
+    for (let w = 0; w < waves.length; w++) {
+      const waveTasks = waves[w];
+      const prompt = buildBatchDispatchPrompt({
+        batchId,
+        modelHint,
+        tasks: waveTasks,
+        waveIndex: w + 1,
+        waveCount: waves.length,
+      });
+
+      try {
+        const sent = await sendFn(targetRoomId, prompt, { account: accountName, authFile });
+        dispatches.push({
+          account: accountName,
+          room_id: targetRoomId,
+          wave_index: w + 1,
+          wave_count: waves.length,
+          task_ids: waveTasks.map((t) => t.task_id),
+          message_id: sent?.id ?? null,
+          created_at: sent?.created_at ?? new Date().toISOString(),
+        });
+      } catch (err) {
+        if (
+          err?.status === 429 ||
+          err?.code === 'RATE_LIMITED' ||
+          err?.status === 401 ||
+          err?.code === 'AUTH_EXPIRED'
+        ) {
+          const remainingTasks = waves.slice(w).flat();
+          if (state) {
+            state.inFlight = Math.max(0, (state.inFlight ?? 0) - remainingTasks.length);
+          }
+          const durationMs =
+            err?.status === 429 || err?.code === 'RATE_LIMITED'
+              ? (err.retryAfterMs ?? 60000)
+              : 300000;
+          const reason = err?.code || `http_${err?.status}`;
+          markCooldown(accountName, durationMs, reason, {
+            authFile,
+            accountStates,
+          });
+
+          const unpinnedTasks = remainingTasks.map((t) => ({ ...t, account: undefined }));
+          const reassigned = selectAccountsForTasks(unpinnedTasks, accountStates);
+          for (const [nextAccount, nextTasks] of reassigned.entries()) {
+            const nextState = stateByName.get(nextAccount);
+            if (nextState) {
+              nextState.inFlight = (nextState.inFlight ?? 0) + nextTasks.length;
+            }
+            const existingPending = pendingQueue.find((item) => item.accountName === nextAccount);
+            if (existingPending) {
+              existingPending.tasks.push(...nextTasks);
+            } else {
+              pendingQueue.push({ accountName: nextAccount, tasks: nextTasks });
+            }
+          }
+          break;
+        }
+        throw err;
+      }
+    }
+  }
+
+  // Normalize per-account wave_index (1-based) and wave_count across all delivered dispatches.
+  const dispatchesByAccount = new Map();
+  for (const d of dispatches) {
+    let list = dispatchesByAccount.get(d.account);
+    if (!list) {
+      list = [];
+      dispatchesByAccount.set(d.account, list);
+    }
+    list.push(d);
+  }
+  for (const list of dispatchesByAccount.values()) {
+    const count = list.length;
+    for (let i = 0; i < count; i++) {
+      list[i].wave_index = i + 1;
+      list[i].wave_count = count;
+    }
+  }
+
+  const createdAt = new Date().toISOString();
+  const manifest = {
+    batch_id: batchId,
+    created_at: createdAt,
+    model_hint: modelHint,
+    cwd: resolvedCwd,
+    dry_run: Boolean(dryRun),
+    accounts: dispatches.map((d) => ({
+      account: d.account,
+      room_id: d.room_id,
+      wave_index: d.wave_index,
+      wave_count: d.wave_count,
+      task_ids: d.task_ids,
+      message_id: d.message_id,
+      created_at: d.created_at,
+    })),
+    tasks: enrichedTasks.map((t) => ({
+      task_id: t.task_id,
+      title: t.title ?? null,
+      write_scope: Array.isArray(t.write_scope)
+        ? t.write_scope
+        : t.write_scope
+          ? [t.write_scope]
+          : [],
+      task_file: t.task_file,
+      receipt_file: t.receipt_file,
+    })),
+  };
+
+  await fsp.writeFile(batchPaths.manifestFile, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+
+  return {
+    ok: true,
+    dry_run: Boolean(dryRun),
+    batch_id: batchId,
+    model_hint: modelHint,
+    manifest_path: batchPaths.manifestFile,
+    results_dir: batchPaths.resultsDir,
+    total_tasks: enrichedTasks.length,
+    dispatches,
+  };
+}
+
+function groupManifestAccounts(manifestAccounts) {
+  const groups = new Map();
+  if (!Array.isArray(manifestAccounts)) return [];
+
+  for (const acc of manifestAccounts) {
+    if (!acc || !acc.room_id) continue;
+    const key = `${acc.account ?? ''}::${acc.room_id}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        account: acc.account ?? null,
+        room_id: acc.room_id,
+        earliestCreatedAt: null,
+        taskIds: [],
+        waves: [],
+      };
+      groups.set(key, group);
+    }
+    const waveTaskIds = Array.isArray(acc.task_ids) ? acc.task_ids : [];
+    group.waves.push({
+      wave_index: acc.wave_index ?? group.waves.length + 1,
+      task_ids: waveTaskIds,
+      created_at: acc.created_at ?? null,
+    });
+    for (const id of waveTaskIds) {
+      if (!group.taskIds.includes(id)) {
+        group.taskIds.push(id);
+      }
+    }
+    if (acc.created_at) {
+      if (!group.earliestCreatedAt || isAfterIso(group.earliestCreatedAt, acc.created_at)) {
+        group.earliestCreatedAt = acc.created_at;
+      }
+    }
+  }
+  return Array.from(groups.values());
+}
+
+export async function watchBatch({
+  batchId,
+  cwd = process.cwd(),
+  timeoutMs = 1500000,
+  pollMs = BATCH_WATCH_POLL_MS,
+  fallbackChat = false,
+  checkChatRefusal = false,
+  chatCheckIntervalMs = DEFAULT_CHAT_CHECK_INTERVAL_MS,
+  authFile,
+  getMessagesFn = getMessages,
+  onReceipt,
+} = {}) {
+  const safeBatchId = validateTaskId(batchId);
+  const batchPaths = getBatchPaths(cwd, safeBatchId);
+
+  let manifest;
+  try {
+    const raw = await fsp.readFile(batchPaths.manifestFile, 'utf8');
+    manifest = JSON.parse(raw);
+  } catch (err) {
+    const wrapped = new Error(
+      `Failed to read batch manifest at ${batchPaths.manifestFile}: ${err?.message ?? err}`,
+    );
+    wrapped.code = 'MANIFEST_NOT_FOUND';
+    throw wrapped;
+  }
+
+  const expectedTaskIds = (manifest.tasks ?? []).map((t) => t.task_id);
+  const total = expectedTaskIds.length;
+  await fsp.mkdir(batchPaths.resultsDir, { recursive: true });
+
+  const canonicalByFileLower = new Map();
+  for (const id of expectedTaskIds) {
+    canonicalByFileLower.set(`${id}.json`.toLowerCase(), id);
+  }
+
+  const results = {};
+  if (total === 0) {
+    return {
+      event: 'batch_complete',
+      batch_id: safeBatchId,
+      total: 0,
+      completed: 0,
+      results,
+    };
+  }
+
+  const accountGroups = groupManifestAccounts(manifest.accounts);
+  const enableChatRefusalCheck =
+    Boolean(fallbackChat || checkChatRefusal) &&
+    accountGroups.length > 0 &&
+    Number.isFinite(chatCheckIntervalMs) &&
+    chatCheckIntervalMs > 0;
+
+  let settled = false;
+  let timedOut = false;
+  let watcher = null;
+  let pollTimer = null;
+  let hardTimer = null;
+  let chatCheckTimer = null;
+  let chatCheckInFlight = false;
+  const chatAbort = new AbortController();
+  const inFlightReads = new Map();
+
+  const cleanup = () => {
+    if (!chatAbort.signal.aborted) {
+      chatAbort.abort();
+    }
+    if (hardTimer) {
+      clearTimeout(hardTimer);
+      hardTimer = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    if (chatCheckTimer) {
+      clearInterval(chatCheckTimer);
+      chatCheckTimer = null;
+    }
+    if (watcher) {
+      try {
+        watcher.close();
+      } catch {
+        // Ignore close errors.
+      }
+      watcher = null;
+    }
+  };
+
+  try {
+    return await new Promise((resolve) => {
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(payload);
+      };
+
+      const checkTaskFile = (taskId) => {
+        if (settled || timedOut || Object.hasOwn(results, taskId)) {
+          return Promise.resolve();
+        }
+        const existing = inFlightReads.get(taskId);
+        if (existing) {
+          return existing;
+        }
+        const receiptFile = path.join(batchPaths.resultsDir, `${taskId}.json`);
+        const run = (async () => {
+          try {
+            const receipt = await readReceiptWithRetry(receiptFile, 5, 50);
+            if (settled || timedOut || Object.hasOwn(results, taskId)) return;
+            results[taskId] = receipt;
+            const completed = Object.keys(results).length;
+            emitEvent(onReceipt, {
+              event: 'task_receipt',
+              batch_id: safeBatchId,
+              task_id: taskId,
+              status: receipt.status ?? 'UNKNOWN',
+              completed,
+              total,
+              receipt_path: receiptFile,
+            });
+
+            if (completed >= total) {
+              finish({
+                event: 'batch_complete',
+                batch_id: safeBatchId,
+                total,
+                completed,
+                results,
+              });
+            }
+          } catch {
+            // Receipt not ready or partial write; rescan will retry.
+          } finally {
+            inFlightReads.delete(taskId);
+          }
+        })();
+        inFlightReads.set(taskId, run);
+        return run;
+      };
+
+      const scanDir = async () => {
+        if (settled || timedOut) return;
+        let entries;
+        try {
+          entries = await fsp.readdir(batchPaths.resultsDir);
+        } catch {
+          return;
+        }
+        const checks = [];
+        for (const name of entries) {
+          if (settled || timedOut) break;
+          if (!name.toLowerCase().endsWith('.json')) continue;
+          const canonicalId = canonicalByFileLower.get(name.toLowerCase());
+          if (canonicalId && !Object.hasOwn(results, canonicalId)) {
+            checks.push(checkTaskFile(canonicalId));
+          }
+        }
+        await Promise.all(checks);
+      };
+
+      const hasPendingZeroReceiptWave = (group) =>
+        group.waves.some(
+          (w) =>
+            w.task_ids.length > 0 &&
+            w.task_ids.every((id) => !Object.hasOwn(results, id)),
+        );
+
+      const checkChatRefusals = async () => {
+        if (settled || timedOut || chatCheckInFlight) return;
+        chatCheckInFlight = true;
+        try {
+          await scanDir();
+          if (settled || timedOut) return;
+
+          const candidateRefusals = [];
+          for (const group of accountGroups) {
+            if (settled || timedOut) return;
+            const groupMissing = group.taskIds.filter((id) => !Object.hasOwn(results, id));
+            if (groupMissing.length === 0) continue;
+            if (!hasPendingZeroReceiptWave(group)) continue;
+
+            let msgs;
+            try {
+              msgs = await getMessagesFn(group.room_id, 16, {
+                account: group.account,
+                authFile,
+                signal: chatAbort.signal,
+              });
+            } catch {
+              // Swallow transient network errors during periodic polling.
+              continue;
+            }
+            if (settled || timedOut) return;
+
+            const list = Array.isArray(msgs) ? msgs : [];
+            for (const m of list) {
+              if (!isFromDotMessage(m)) continue;
+              if (!isAfterIso(m.created_at, group.earliestCreatedAt)) continue;
+              const text = extractMessageText(m);
+              if (!text || isPositiveAckMessage(text)) continue;
+              if (REFUSAL_RE.test(text)) {
+                candidateRefusals.push({
+                  group,
+                  entry: {
+                    account: group.account,
+                    room_id: group.room_id,
+                    message_id: m.id ?? null,
+                    created_at: m.created_at ?? null,
+                    text: text.slice(0, 500),
+                  },
+                });
+                break;
+              }
+            }
+          }
+
+          if (candidateRefusals.length === 0 || settled || timedOut) return;
+
+          // Fresh rescan before aborting so receipts that landed during network fetch win.
+          await scanDir();
+          if (settled || timedOut) return;
+
+          const activeRefusals = candidateRefusals
+            .filter(({ group }) => {
+              const groupMissing = group.taskIds.filter((id) => !Object.hasOwn(results, id));
+              return groupMissing.length > 0 && hasPendingZeroReceiptWave(group);
+            })
+            .map(({ entry }) => entry);
+
+          if (activeRefusals.length === 0) return;
+
+          const missing = expectedTaskIds.filter((id) => !Object.hasOwn(results, id));
+          if (missing.length === 0) return;
+
+          finish({
+            event: 'batch_refused',
+            batch_id: safeBatchId,
+            total,
+            completed: Object.keys(results).length,
+            missing,
+            refusals: activeRefusals,
+            results,
+          });
+        } catch {
+          // Never throw unhandled errors from periodic refusal polling.
+        } finally {
+          chatCheckInFlight = false;
+        }
+      };
+
+      hardTimer = setTimeout(async () => {
+        if (settled || timedOut) return;
+        await scanDir();
+        if (settled) return;
+
+        timedOut = true;
+        cleanup();
+
+        const missingTaskIds = expectedTaskIds.filter((id) => !Object.hasOwn(results, id));
+        const timeoutPayload = {
+          event: 'batch_timeout',
+          batch_id: safeBatchId,
+          total,
+          completed: Object.keys(results).length,
+          missing_task_ids: missingTaskIds,
+          results,
+        };
+
+        if (fallbackChat && accountGroups.length > 0) {
+          const fallbackEntries = [];
+          for (const group of accountGroups) {
+            const hasMissing = group.taskIds.some((id) => !Object.hasOwn(results, id));
+            if (!hasMissing) continue;
+            try {
+              const msgs = await getMessagesFn(group.room_id, 16, {
+                account: group.account,
+                authFile,
+              });
+              const relevant = (Array.isArray(msgs) ? msgs : [])
+                .filter((m) => isFromDotMessage(m) && isAfterIso(m.created_at, group.earliestCreatedAt))
+                .slice(0, 5)
+                .map((m) => ({
+                  id: m.id ?? null,
+                  created_at: m.created_at ?? null,
+                  text: extractMessageText(m).slice(0, 500),
+                }));
+              fallbackEntries.push({
+                account: group.account,
+                room_id: group.room_id,
+                messages: relevant,
+              });
+            } catch (err) {
+              fallbackEntries.push({
+                account: group.account,
+                room_id: group.room_id,
+                error: err?.message ?? String(err),
+              });
+            }
+          }
+          timeoutPayload.fallback_chat = fallbackEntries;
+        }
+
+        finish(timeoutPayload);
+      }, timeoutMs);
+
+      try {
+        watcher = fs.watch(batchPaths.resultsDir, (_eventType, filename) => {
+          if (settled || timedOut) return;
+          if (!filename) {
+            void scanDir();
+            return;
+          }
+          const lower = String(filename).toLowerCase();
+          if (!lower.endsWith('.json')) return;
+          const canonicalId = canonicalByFileLower.get(lower);
+          if (canonicalId) {
+            void checkTaskFile(canonicalId);
+          }
+        });
+        watcher.on('error', () => {
+          // Periodic rescan fallback remains active.
+        });
+      } catch {
+        // Periodic rescan fallback remains active.
+      }
+
+      pollTimer = setInterval(() => {
+        void scanDir();
+      }, pollMs);
+
+      if (enableChatRefusalCheck) {
+        chatCheckTimer = setInterval(() => {
+          void checkChatRefusals();
+        }, chatCheckIntervalMs);
+      }
+
+      void scanDir();
+    });
+  } finally {
+    cleanup();
+  }
+}
+
+export async function waitForTask({
+  roomId,
+  worktree,
+  taskId,
+  afterIso,
+  timeoutMs = 1500000,
+  pollMs = 2500,
+  graceMs = 5000,
+  account,
+  authFile,
+  onEvent,
+} = {}) {
+  if (!worktree || !taskId) {
+    const err = new Error('waitForTask requires both worktree and taskId');
+    err.code = 'INVALID_ARGS';
+    throw err;
+  }
+  const { receiptsDir, receiptFile } = getBridgePaths(worktree, taskId);
+  await fsp.mkdir(receiptsDir, { recursive: true });
+  const receiptBasenameLower = path.basename(receiptFile).toLowerCase();
+
+  let settled = false;
+  let watcher = null;
+  let hardTimer = null;
+  let receiptPollTimer = null;
+  let msgPollTimer = null;
+  let graceTimer = null;
+  let activeCheckPromise = null;
+  let currentPollMs = pollMs;
+  const pollAbort = new AbortController();
+  let newDotMsgs = [];
+  let latestTerminalReply = null;
+  const seenMsgKeys = new Set();
+
+  const cleanup = () => {
+    if (!pollAbort.signal.aborted) {
+      pollAbort.abort();
+    }
+    if (hardTimer) {
+      clearTimeout(hardTimer);
+      hardTimer = null;
+    }
+    if (receiptPollTimer) {
+      clearInterval(receiptPollTimer);
+      receiptPollTimer = null;
+    }
+    if (msgPollTimer) {
+      clearTimeout(msgPollTimer);
+      msgPollTimer = null;
+    }
+    if (graceTimer) {
+      clearTimeout(graceTimer);
+      graceTimer = null;
+    }
+    if (watcher) {
+      try {
+        watcher.close();
+      } catch {
+        // Ignore close errors.
+      }
+      watcher = null;
+    }
+  };
+
+  try {
+    return await new Promise((resolve) => {
+      const finish = (result) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(result);
+      };
+
+      const checkReceipt = async (retries = 5, { waitInFlight = false } = {}) => {
+        if (settled) return true;
+        if (activeCheckPromise) {
+          if (!waitInFlight) return false;
+          const prevOk = await activeCheckPromise;
+          if (prevOk || settled) return true;
+        }
+        const run = (async () => {
+          try {
+            const receipt = await readReceiptWithRetry(receiptFile, retries, 60);
+            finish({
+              bridge_state: 'ok',
+              task_id: taskId,
+              receipt_path: receiptFile,
+              receipt,
+              protocol_status: receipt.status || 'UNKNOWN',
+            });
+            return true;
+          } catch {
+            return false;
+          } finally {
+            activeCheckPromise = null;
+          }
+        })();
+        activeCheckPromise = run;
+        return run;
+      };
+
+      const armGraceFallback = (replyText) => {
+        latestTerminalReply = replyText;
+        if (graceTimer || settled) return;
+        graceTimer = setTimeout(async () => {
+          graceTimer = null;
+          if (settled) return;
+          const ok = await checkReceipt(3, { waitInFlight: true });
+          if (!ok && !settled) {
+            finish({
+              bridge_state: 'web_reply_fallback',
+              task_id: taskId,
+              latest_reply: latestTerminalReply,
+              messages: newDotMsgs,
+            });
+          }
+        }, graceMs);
+      };
+
+      const pollMessages = async () => {
+        if (settled || !roomId) return;
+        let nextDelay = pollMs;
+        try {
+          const raw = await getMessages(roomId, 16, {
+            signal: pollAbort.signal,
+            account,
+            authFile,
+          });
+          if (settled) return;
+          currentPollMs = pollMs;
+          const list = Array.isArray(raw)
+            ? raw
+            : Array.isArray(raw?.messages)
+              ? raw.messages
+              : [];
+
+          const dotMsgs = list
+            .filter((m) => m?.is_dot && isAfterIso(m.created_at, afterIso))
+            .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
+
+          newDotMsgs = dotMsgs;
+
+          for (const msg of dotMsgs) {
+            const text = extractMessageText(msg);
+            const key = msg.id ?? msg.message_id ?? `${msg.created_at || ''}:${text}`;
+            if (seenMsgKeys.has(key)) continue;
+            seenMsgKeys.add(key);
+
+            if (TERMINAL_RE.test(text)) {
+              const ok = await checkReceipt(3, { waitInFlight: true });
+              if (!ok && !settled) {
+                armGraceFallback(text);
+              }
+            } else {
+              emitEvent(onEvent, {
+                type: 'progress',
+                bridge_state: 'delegated_running',
+                preview: text.slice(0, 200),
+              });
+            }
+          }
+        } catch (err) {
+          if (settled || pollAbort.signal.aborted) return;
+          if (err?.code === 'RATE_LIMITED' || err?.status === 429) {
+            currentPollMs =
+              typeof err.retryAfterMs === 'number' && err.retryAfterMs > 0
+                ? Math.min(err.retryAfterMs, 60000)
+                : Math.min(currentPollMs * 2, 30000);
+            nextDelay = currentPollMs;
+          }
+          emitEvent(onEvent, {
+            type: 'poll_error',
+            error: err?.message || String(err),
+          });
+        } finally {
+          if (!settled) {
+            msgPollTimer = setTimeout(pollMessages, nextDelay);
+          }
+        }
+      };
+
+      hardTimer = setTimeout(() => {
+        finish({
+          bridge_state: 'timeout',
+          task_id: taskId,
+          messages: newDotMsgs,
+        });
+      }, timeoutMs);
+
+      try {
+        watcher = fs.watch(receiptsDir, (_eventType, filename) => {
+          if (settled) return;
+          if (!filename || String(filename).toLowerCase() === receiptBasenameLower) {
+            void checkReceipt(5);
+          }
+        });
+        watcher.on('error', () => {
+          // Periodic poll fallback remains active.
+        });
+      } catch {
+        // Fallback to periodic polling if fs.watch fails.
+      }
+
+      receiptPollTimer = setInterval(() => {
+        void checkReceipt(2);
+      }, RECEIPT_POLL_MS);
+
+      void checkReceipt(1);
+      if (roomId) {
+        msgPollTimer = setTimeout(pollMessages, pollMs);
+      }
+    });
+  } finally {
+    cleanup();
+  }
+}
+
+export async function dispatchTask({
+  roomId,
+  worktree,
+  taskId,
+  taskFile,
+  prompt,
+  wait = false,
+  timeoutMs,
+  pollMs,
+  graceMs,
+  account,
+  authFile,
+  onEvent,
+} = {}) {
+  const paths = worktree ? getBridgePaths(worktree, taskId) : null;
+  const resolvedTaskFile = taskFile || paths?.taskFile || null;
+  const receiptPath = paths?.receiptFile || null;
+  const text =
+    prompt ||
+    buildDispatchPrompt({
+      taskId,
+      taskFile: resolvedTaskFile,
+      receiptFile: receiptPath,
+      worktree,
+    });
+
+  const beforeSendIso = new Date().toISOString();
+  const sent = await sendMessage(roomId, text, { account, authFile });
+  const messageId = sent?.id ?? sent?.message_id ?? sent?.message?.id ?? null;
+  const createdAt =
+    sent?.created_at ?? sent?.message?.created_at ?? beforeSendIso;
+
+  if (!wait) {
+    return {
+      bridge_state: 'dispatched',
+      task_id: taskId,
+      room_id: roomId,
+      message_id: messageId,
+      created_at: createdAt,
+      receipt_path: receiptPath,
+    };
+  }
+
+  return await waitForTask({
+    roomId,
+    worktree,
+    taskId,
+    afterIso: createdAt,
+    timeoutMs,
+    pollMs,
+    graceMs,
+    account,
+    authFile,
+    onEvent,
+  });
+}
