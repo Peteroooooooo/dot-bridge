@@ -119,6 +119,23 @@ $CLI dispatch-batch --spec ./batch-spec.json --cwd "/path/to/repo"
 $CLI watch-batch --batch feat-01 --cwd "/path/to/repo" --timeout 600 --fallback-chat
 ```
 
+### 可选：单账号严格批次
+
+普通模式把“收齐回执”视为 `batch_complete`，即使某条回执是 `BLOCKED`。如果要用退出码决定是否进入验收，建议对派发和监听都加 `--strict`：
+
+```bash
+$CLI dispatch-batch --strict --accounts default --spec ./batch-spec.json --cwd /path/to/repo --dry-run
+$CLI dispatch-batch --strict --accounts default --spec ./batch-spec.json --cwd /path/to/repo
+$CLI watch-batch --strict --batch feat-01 --cwd /path/to/repo --timeout 600
+```
+
+- **派发**：只用一个账号，一批最多 `min(maxConcurrency, 6)` 个任务，超限直接报错，不切换账号。并发上限为 1 时，请先验收上一批，再派下一批。这是单次派发的限制，不是跨进程锁。省略 `model_hint` 时使用当前模型，不要求切换或验证模型；显式设置仍优先。
+- **路径**：每个任务都要给出 `write_scope`，只读用 `[]`。填写工作区相对文件或目录，不用绝对路径、`.`、`..`、通配符、`.git`、`.secrets` 或 `.agent-bridge`。回执的 `files_changed` 也用相对路径，不列回执本身。
+- **监听**：严格派发会在 manifest 中记录 `strict: true`，监听时自动生效。`watch-batch --strict` 也可以校验已有正式批次。预览、部分派发、错配的任务 ID、越界改动声明、缺少摘要或验证证据，以及非 `COMPLETED` / `LOCAL_FIX_COMPLETED` 状态均不能通过。`batch_failed`、拒派、超时或输入错误都以非零退出；超时不会取消正在执行的任务。
+- **验收**：成功结果的 `review_required: true` 表示仅通过回执检查。路径检查不解析符号链接，也不能发现漏报。对照派发前后的 `git status --short`、`git diff`、`git diff --cached` 和新增文件，独立运行可信的测试。不要执行回执中的任意命令。
+
+如需使用本机代理，已设置 `HTTP_PROXY`、`HTTPS_PROXY`、`NO_PROXY` 后，可在每条 CLI 命令后加 `--use-env-proxy`，例如 `$CLI dots --use-env-proxy`。该开关需要 Node 提供 `http.setGlobalProxyFromEnv()`，只影响此次 CLI 进程，不读取或修改系统代理设置。
+
 ### 3. 常用命令速查
 
 | 命令 | 作用 |

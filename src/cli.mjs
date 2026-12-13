@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -39,8 +40,8 @@ Usage:
   dot-bridge send --room <id> (--text <msg> | --text-file <path>) [--account <name>] [--wait] [--timeout <sec>]
   dot-bridge dispatch --room <id> --worktree <dir> --task-file <path> [--task-id <id>] [--account <name>] [--wait] [--jsonl] [--timeout <sec>]
   dot-bridge wait --room <id> --worktree <dir> --task-id <id> --after <iso> [--account <name>] [--jsonl] [--timeout <sec>]
-  dot-bridge dispatch-batch [--spec <path-to-json>] [--cwd <dir>] [--accounts <a,b>] [--room <roomId>] [--dry-run]
-  dot-bridge watch-batch --batch <batch_id> [--cwd <dir>] [--timeout <sec>] [--fallback-chat]
+  dot-bridge dispatch-batch [--spec <path-to-json>] [--cwd <dir>] [--accounts <a,b>] [--room <roomId>] [--dry-run] [--strict]
+  dot-bridge watch-batch --batch <batch_id> [--cwd <dir>] [--timeout <sec>] [--fallback-chat] [--strict]
   dot-bridge --help
 
 Options:
@@ -64,6 +65,8 @@ Options:
   --task-id <id>        Task identifier (default: derived from --task-file basename)
   --after <iso>         ISO-8601 timestamp lower bound for Dot replies
   --dry-run             Write batch files and print planned dispatches without sending
+  --strict              One account/wave on dispatch; validate scope and successful receipts
+  --use-env-proxy       Use HTTP_PROXY, HTTPS_PROXY and NO_PROXY via Node's native proxy support
   --fallback-chat       Check Dot chat for upfront refusals and fetch messages on watch-batch timeout
   --wait                Wait for Dot reply or task receipt
   --jsonl               Emit compact (<300B) JSON lines for Monitor integration
@@ -71,7 +74,7 @@ Options:
   -h, --help            Show this help message
 `;
 
-const BOOLEAN_FLAGS = new Set(['wait', 'jsonl', 'help', 'h', 'dry-run', 'fallback-chat']);
+const BOOLEAN_FLAGS = new Set(['wait', 'jsonl', 'help', 'h', 'dry-run', 'fallback-chat', 'strict', 'use-env-proxy']);
 
 function parseCliArgs(argv) {
   const positionals = [];
@@ -472,6 +475,7 @@ async function runDispatchBatch(flags) {
     accounts,
     roomId,
     dryRun,
+    strict: flags.strict,
   });
   writeJson(summary);
 }
@@ -487,11 +491,12 @@ async function runWatchBatch(flags) {
     cwd,
     timeoutMs,
     fallbackChat,
+    strict: flags.strict,
     onReceipt: (ev) => writeJsonl(ev),
   });
 
   writeRawJsonl(result);
-  if (result.event === 'batch_timeout' || result.event === 'batch_refused') {
+  if (result.event !== 'batch_complete') {
     process.exitCode = 1;
   }
 }
@@ -507,6 +512,21 @@ async function main() {
 
   if (flags.account !== undefined && !String(flags.account).trim()) {
     throw createCliError('Invalid --account: value cannot be empty', 'INVALID_ARGS');
+  }
+
+  if (flags.strict && command !== 'dispatch-batch' && command !== 'watch-batch') {
+    throw createCliError('--strict requires dispatch-batch or watch-batch.', 'INVALID_ARGS');
+  }
+  if (flags['use-env-proxy']) {
+    if (typeof http.setGlobalProxyFromEnv !== 'function') {
+      throw createCliError('This Node version lacks http.setGlobalProxyFromEnv().', 'PROXY_UNSUPPORTED');
+    }
+    try {
+      http.setGlobalProxyFromEnv();
+    } catch {
+      // Proxy URLs may contain credentials. Do not print the original error.
+      throw createCliError('Check the proxy environment variables.', 'INVALID_PROXY');
+    }
   }
 
   switch (command) {

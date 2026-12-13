@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { sendMessage, getMessages } from './client.mjs';
+import { CURRENT_MODEL, validateStrictTasks, checkCapacity, assessReceipts } from './strict.mjs';
 import {
   buildAccountStates,
   selectAccountsForTasks,
@@ -386,6 +387,7 @@ export async function dispatchBatch({
   accounts,
   roomId,
   dryRun = false,
+  strict = false,
   authFile,
   sendFn = sendMessage,
 } = {}) {
@@ -400,7 +402,7 @@ export async function dispatchBatch({
   const modelHint =
     typeof spec.model_hint === 'string' && spec.model_hint.trim()
       ? spec.model_hint.trim()
-      : DEFAULT_MODEL_HINT;
+      : strict ? CURRENT_MODEL : DEFAULT_MODEL_HINT;
 
   const seenTaskIds = new Set();
   for (const task of spec.tasks) {
@@ -414,6 +416,7 @@ export async function dispatchBatch({
     seenTaskIds.add(idKey);
   }
 
+  if (strict) validateStrictTasks(spec.tasks);
   validateDisjointWriteScopes(spec.tasks, { cwd: resolvedCwd });
 
   const batchPaths = getBatchPaths(resolvedCwd, batchId);
@@ -448,25 +451,6 @@ export async function dispatchBatch({
     if (err?.code === 'BATCH_ALREADY_EXISTS') throw err;
     if (err?.code !== 'ENOENT') throw err;
   }
-  await fsp.mkdir(batchPaths.tasksDir, { recursive: true });
-  await fsp.mkdir(batchPaths.resultsDir, { recursive: true });
-  await ensureGitignoreHasBridge(resolvedCwd);
-
-  const enrichedTasks = [];
-  for (const task of spec.tasks) {
-    const taskId = validateTaskId(task.task_id);
-    const taskFile = path.join(batchPaths.tasksDir, `${taskId}.md`);
-    const receiptFile = path.join(batchPaths.resultsDir, `${taskId}.json`);
-    const md = renderTaskContractMarkdown(task, { batchId, modelHint, receiptFile });
-    await fsp.writeFile(taskFile, md, 'utf8');
-    enrichedTasks.push({
-      ...task,
-      task_id: taskId,
-      task_file: taskFile,
-      receipt_file: receiptFile,
-    });
-  }
-
   let accountStates = buildAccountStates({ accounts, authFile });
   if (accountStates.length === 0 && dryRun) {
     const names = Array.isArray(accounts) && accounts.length > 0 ? accounts : ['default'];
@@ -480,6 +464,29 @@ export async function dispatchBatch({
       cooldownUntil: null,
       inFlight: 0,
     }));
+  }
+
+  if (strict) checkCapacity(accountStates, spec.tasks.length, MAX_DOT_SUBAGENTS_PER_WAVE, accounts);
+  await fsp.mkdir(batchPaths.tasksDir, { recursive: true });
+  await fsp.mkdir(batchPaths.resultsDir, { recursive: true });
+  await ensureGitignoreHasBridge(resolvedCwd);
+
+  const enrichedTasks = [];
+  for (const task of spec.tasks) {
+    const taskId = validateTaskId(task.task_id);
+    const taskFile = path.join(batchPaths.tasksDir, `${taskId}.md`);
+    const receiptFile = path.join(batchPaths.resultsDir, `${taskId}.json`);
+    const md = renderTaskContractMarkdown(task, { batchId, modelHint, receiptFile });
+    const instructions = strict
+      ? '\nStrict receipt: use workspace-relative paths in files_changed ([] for read-only), a non-empty summary and verification evidence. Exclude the receipt itself.\n'
+      : '';
+    await fsp.writeFile(taskFile, md + instructions, 'utf8');
+    enrichedTasks.push({
+      ...task,
+      task_id: taskId,
+      task_file: taskFile,
+      receipt_file: receiptFile,
+    });
   }
 
   const stateByName = new Map(accountStates.map((st) => [st.name, st]));
@@ -541,6 +548,7 @@ export async function dispatchBatch({
       model_hint: modelHint,
       cwd: resolvedCwd,
       dry_run: Boolean(dryRun),
+      ...(strict && { strict: true }),
       ...extra,
       accounts: dispatches.map((d) => ({
         account: d.account,
@@ -658,6 +666,7 @@ export async function dispatchBatch({
               accountStates,
             });
 
+            if (strict) throw err; // Never change accounts or queue a second wave.
             const unpinnedTasks = remainingTasks.map((t) => ({ ...t, account: undefined }));
             const reassigned = selectAccountsForTasks(unpinnedTasks, accountStates);
             for (const [nextAccount, nextTasks] of reassigned.entries()) {
@@ -767,6 +776,7 @@ export async function watchBatch({
   timeoutMs = 1500000,
   pollMs = BATCH_WATCH_POLL_MS,
   fallbackChat = false,
+  strict = false,
   checkChatRefusal = false,
   chatCheckIntervalMs = DEFAULT_CHAT_CHECK_INTERVAL_MS,
   authFile,
@@ -788,7 +798,18 @@ export async function watchBatch({
     throw wrapped;
   }
 
-  const expectedTaskIds = (manifest.tasks ?? []).map((t) => t.task_id);
+  const enforce = strict || manifest.strict === true;
+  if (enforce) {
+    if (manifest.batch_id !== safeBatchId || manifest.dry_run || manifest.partial ||
+        manifest.unsent_task_ids?.length || !Array.isArray(manifest.tasks) || !manifest.tasks.length) {
+      return { event: 'batch_failed', batch_id: safeBatchId, code: 'INCOMPLETE_MANIFEST' };
+    }
+    validateStrictTasks(manifest.tasks);
+  }
+  const expectedTaskIds = (manifest.tasks ?? []).map(t => enforce ? validateTaskId(t.task_id) : t.task_id);
+  if (enforce && new Set(expectedTaskIds.map(id => id.toLowerCase())).size !== expectedTaskIds.length) {
+    return { event: 'batch_failed', batch_id: safeBatchId, code: 'DUPLICATE_TASK_ID' };
+  }
   const total = expectedTaskIds.length;
   const partialMeta = manifest.partial
     ? {
@@ -803,7 +824,7 @@ export async function watchBatch({
     canonicalByFileLower.set(`${id}.json`.toLowerCase(), id);
   }
 
-  const results = {};
+  const results = enforce ? Object.create(null) : {};
   if (total === 0) {
     return {
       event: 'batch_complete',
@@ -864,7 +885,9 @@ export async function watchBatch({
         if (settled) return;
         settled = true;
         cleanup();
-        resolve(payload);
+        resolve(enforce && payload.event === 'batch_complete'
+          ? assessReceipts(payload, manifest.tasks)
+          : payload);
       };
 
       const checkTaskFile = (taskId) => {
