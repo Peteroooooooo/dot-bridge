@@ -362,6 +362,7 @@ export function redactAccountSummary(name, rec, defaultAccount) {
     isExpired,
     maxConcurrency: normalizeMaxConcurrency(rec?.maxConcurrency),
     cooldownUntil: rec?.cooldownUntil ?? null,
+    cooldownReason: rec?.cooldownReason ?? null,
     isDefault: name === defaultAccount,
     hasCookies,
     hasAccessToken,

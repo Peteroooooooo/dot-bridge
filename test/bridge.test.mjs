@@ -317,10 +317,14 @@ describe('pool scheduler (Least-In-Flight & cooldown failover)', () => {
       const deliveredIds = res.dispatches.flatMap((d) => d.task_ids).sort();
       assert.deepEqual(deliveredIds, ['t1', 't2']);
 
-      // Verify a1 is now marked in cooldown in auth.json
+      // Verify a1 is now marked in cooldown in auth.json and surfaced in warnings
       const statusA1 = getAuthStatus({ account: 'a1', authFile });
       assert.ok(statusA1.cooldownUntil);
-      assert.ok(Date.parse(statusA1.cooldownUntil) > Date.now());
+      assert.ok(Date.parse(statusA1.cooldownUntil) > new Date().getTime());
+      assert.equal(res.warnings?.length, 1);
+      assert.equal(res.warnings[0].account, 'a1');
+      assert.equal(res.warnings[0].code, 'RATE_LIMITED');
+      assert.equal(res.warnings[0].action, 'failover');
     } finally {
       clearCooldown();
       await fsp.rm(tmpDir, { recursive: true, force: true });
@@ -1619,6 +1623,65 @@ describe('hardening regressions (auth identity/race, partial manifest, CLI flags
           }),
         { code: 'BATCH_ALREADY_EXISTS' },
       );
+    } finally {
+      clearCooldown();
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('emits AUTH_EXPIRED warnings on auth failover and when skipping an already-expired account', async () => {
+    clearCooldown();
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-auth-warn-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      await addAccount(
+        { name: 'a1', token: makeFutureJwt('acct-w1'), roomId: 'room-w1', maxConcurrency: 5 },
+        { authFile },
+      );
+      await addAccount(
+        { name: 'a2', token: makeFutureJwt('acct-w2'), roomId: 'room-w2', maxConcurrency: 5 },
+        { authFile },
+      );
+
+      // First batch: a1 fails with AUTH_EXPIRED -> fails over to a2 and reports warning
+      const res1 = await dispatchBatch({
+        spec: {
+          batch_id: 'auth-warn-01',
+          tasks: [{ task_id: 't1', goal: 'Task 1', account: 'a1', write_scope: ['src/t1.mjs'] }],
+        },
+        cwd: tmpDir,
+        authFile,
+        sendFn: async (_roomId, _prompt, opts) => {
+          if (opts.account === 'a1') {
+            const err = new Error('Auth expired');
+            err.status = 401;
+            err.code = 'AUTH_EXPIRED';
+            throw err;
+          }
+          return { id: 'msg-w1', created_at: new Date().toISOString() };
+        },
+      });
+      assert.equal(res1.ok, true);
+      assert.equal(res1.warnings?.length, 1);
+      assert.equal(res1.warnings[0].account, 'a1');
+      assert.equal(res1.warnings[0].code, 'AUTH_EXPIRED');
+      assert.equal(res1.warnings[0].action, 'failover');
+
+      // Second batch while a1 is in AUTH_EXPIRED cooldown -> reports skipped warning upfront
+      const res2 = await dispatchBatch({
+        spec: {
+          batch_id: 'auth-warn-02',
+          tasks: [{ task_id: 't2', goal: 'Task 2', write_scope: ['src/t2.mjs'] }],
+        },
+        cwd: tmpDir,
+        authFile,
+        sendFn: async () => ({ id: 'msg-w2', created_at: new Date().toISOString() }),
+      });
+      assert.equal(res2.ok, true);
+      assert.equal(res2.warnings?.length, 1);
+      assert.equal(res2.warnings[0].account, 'a1');
+      assert.equal(res2.warnings[0].code, 'AUTH_EXPIRED');
+      assert.equal(res2.warnings[0].action, 'skipped');
     } finally {
       clearCooldown();
       await fsp.rm(tmpDir, { recursive: true, force: true });

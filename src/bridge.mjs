@@ -485,6 +485,23 @@ export async function dispatchBatch({
   const stateByName = new Map(accountStates.map((st) => [st.name, st]));
   const initialAssignment = selectAccountsForTasks(enrichedTasks, accountStates);
 
+  const warnings = [];
+  const nowMs = new Date().getTime();
+  for (const st of accountStates) {
+    const cooldownMs = st.cooldownUntil ? Date.parse(st.cooldownUntil) : 0;
+    const inAuthCooldown =
+      cooldownMs > nowMs &&
+      (st.cooldownReason === 'AUTH_EXPIRED' || st.cooldownReason === 'http_401');
+    if (st.isExpired === true || inAuthCooldown) {
+      warnings.push({
+        account: st['name'],
+        code: 'AUTH_EXPIRED',
+        action: 'skipped',
+        message: `Account "${st['name']}" is expired or needs re-login; skipped for this batch.`,
+      });
+    }
+  }
+
   const dispatches = [];
   const pendingQueue = Array.from(initialAssignment.entries()).map(([accountName, tasks]) => {
     const st = stateByName.get(accountName);
@@ -627,6 +644,15 @@ export async function dispatchBatch({
                 ? (err.retryAfterMs ?? 60000)
                 : 300000;
             const reason = err?.code || `http_${err?.status}`;
+            const isAuthErr = err?.status === 401 || err?.code === 'AUTH_EXPIRED';
+            warnings.push({
+              account: accountName,
+              code: reason,
+              action: 'failover',
+              message: isAuthErr
+                ? `Account "${accountName}" returned auth error (${reason}); tasks failed over. Re-login / re-import cookies required.`
+                : `Account "${accountName}" hit rate limit (${reason}); tasks failed over.`,
+            });
             markCooldown(accountName, durationMs, reason, {
               authFile,
               accountStates,
@@ -692,6 +718,7 @@ export async function dispatchBatch({
     results_dir: batchPaths.resultsDir,
     total_tasks: enrichedTasks.length,
     dispatches,
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }
 
