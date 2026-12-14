@@ -138,3 +138,10 @@ $CLI watch-batch --batch feat-01 --cwd "/path/to/repo" --timeout 600 --fallback-
 
 - **Claude Code**：仓库已内置开箱即用的通用 Skill 模板 **[`skills/astra-dispatch/SKILL.md`](skills/astra-dispatch/SKILL.md)**，复制到 `~/.claude/skills/astra-dispatch/` 目录并把 `<DOT_BRIDGE_DIR>` 改成你的本地路径即可；派完活直接用 `Monitor` 挂着跑 `watch-batch`，不阻塞主对话，收齐自动唤醒进入验收。
 - **其他本地 Agent（Codex / Cursor / Aider / 自定义脚本）**：把 `dispatch-batch` 和 `watch-batch` 当成普通命令行工具调用，等 `watch-batch` 退出后直接读 `.agent-bridge/results/<批次名>/*.json` 即可。
+
+---
+
+## 社区与许可
+
+- 社区交流与友链：[LINUX DO](https://linux.do)
+- 开源协议：[MIT License](LICENSE)

@@ -1,6 +1,7 @@
 {
   "name": "dot-bridge",
   "version": "0.1.0",
+  "license": "MIT",
   "type": "module",
   "bin": {
     "dot-bridge": "./src/cli.mjs"
