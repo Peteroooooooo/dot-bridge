@@ -468,6 +468,8 @@ describe('dispatch-batch --dry-run', () => {
       assert.ok(prompt.includes('mod-b'), 'prompt must list mod-b');
       assert.ok(prompt.includes('.tmp'), 'prompt must specify atomic .tmp rename');
       assert.ok(prompt.includes('ACK'), 'prompt must request concise ACK in main chat');
+      assert.ok(prompt.includes('PLAN_DEVIATION'), 'prompt must include Astra stop-on-deviation boundary');
+      assert.ok(prompt.includes('Deferred'), 'prompt must instruct logging out-of-scope issues as Deferred');
 
       const batchPaths = getBatchPaths(tmpDir, 'batch-dry-01');
       const manifest = JSON.parse(await fsp.readFile(batchPaths.manifestFile, 'utf8'));

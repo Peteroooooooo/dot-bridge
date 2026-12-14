@@ -175,12 +175,19 @@ export async function readReceiptWithRetry(receiptFile, retries = 5, delayMs = 6
   throw lastErr;
 }
 
+const ASTRA_EXECUTION_RULES = [
+  '4. Reality over plan: fix minor in-scope deviations (without changing locked public API/protocol/deps) and continue; if forced out of scope, touching locked API/deps, core premise is false, or deliverable must change, STOP immediately and report `PLAN_DEVIATION`/`BLOCKED` with `file:line` facts and minimal options (log out-of-scope issues as `Deferred`, do not edit them).',
+  '5. Minimal cohesive diff: no unrelated formatting, refactoring, new deps, or premature wrapper/helper abstractions; validate at external boundaries (user input, protocol, external I/O), trust internal types/contracts, fail fast, and never swallow errors.',
+  '6. Real Done: pass the actual verification commands before delivery—never weaken assertions, delete tests, or mock core logic to force a pass.',
+];
+
 export function buildDispatchPrompt({ taskId, taskFile, receiptFile, worktree }) {
   const derived = worktree && taskId ? getBridgePaths(worktree, taskId) : null;
   const absTaskFile = path.resolve(taskFile || derived?.taskFile || '');
   const absReceiptFile = path.resolve(receiptFile || derived?.receiptFile || '');
   return [
     `请读取任务单 ${absTaskFile}（task_id: ${taskId}），严格在其写边界与验证预算内执行。`,
+    '执行边界：代码实况高于规划，最小内聚改动（不做无关重构/格式化/私自加依赖，只在外部边界校验，不吞错）；若必须越界、改锁定接口/依赖或核心前提为假，立即停机并给出 file:line 事实与最小建议，范围外问题只记入 Deferred；交付前必须跑通真实命令，不弱化断言或删测试凑通过。',
     `完成后请原子写入 JSON 回执（先写 .tmp 再 rename）到 ${absReceiptFile}（status 取 COMPLETED|LOCAL_FIX_COMPLETED|PLAN_DEVIATION|BLOCKED）。`,
     `最后在聊天回复末尾输出终态标记：RECEIPT_WRITTEN:${taskId}（若遇偏离/阻塞/需澄清，则输出 PLAN_DEVIATION:${taskId} / BLOCKED:${taskId} / NEEDS_CLARIFICATION:${taskId}）。`,
   ].join('\n');
@@ -360,6 +367,7 @@ export function buildBatchDispatchPrompt({
     '1. Read the local task contract file at the exact absolute path listed below.',
     '2. Execute strictly within its declared `write_scope` (do not touch files outside write_scope).',
     '3. Atomically write its JSON receipt (write `<receipt_path>.tmp` then rename to `<receipt_path>`) with fields: `task_id`, `status`, `files_changed`, `verification`, `summary`.',
+    ...ASTRA_EXECUTION_RULES,
     '',
     'Tasks:',
   ];
