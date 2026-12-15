@@ -37,18 +37,20 @@ $CLI dots --limit 20 [--account <name>]
 
 若认证过期，让用户从浏览器重新保存 `https://chatgpt.com/api/auth/session` JSON 后执行 `auth add --name <name> --file <json>` 或 `auth import <file> [--account <name>]`。
 
-## 2. 批量并行派单流程（推荐多任务扇出）
+## 2. 批量并行派单流程（默认经 Dot 纯传话筒转交 Astra 6.3 Ultra 主理人）
 
-当有多个写边界互不重叠的独立子任务需要并行交给 Astra（默认 `Astra 6.3`）时，使用 `dispatch-batch` + `watch-batch`：
+`send`、`dispatch`、`dispatch-batch` 默认全部套用「纯传话筒」外框：强制 Dot 主对话框不调用工具、不改写/缩短正文，原封不动转给房间里唯一的 **`Astra 6.3 Ultra` 主理人**，由主理人亲自执行或继续并发拉起下级子代理（仅 `send --raw` 会绕过外框直发给 Dot 主对话框）。
+
+当有多个写边界互不重叠的独立子任务需要并行交给 Astra（默认 `Astra 6.3 Ultra`）时，使用 `dispatch-batch` + `watch-batch`：
 
 ### Step 1：准备 Batch Spec JSON
 
-构造 spec（确保每个任务的 `write_scope` 严格互斥，`dispatch-batch` 会自动做路径与父子目录重叠校验，冲突即报 `WRITE_SCOPE_CONFLICT`）。`model_hint` 默认 `"Astra 6.3"`，**可直接带上思考档位/强度**（如 `"Astra 6.3 high"`、`"Astra 6.3 max"`、`"Astra 6.3 ultra"`），由总控 Agent 按任务难度自主选用或按用户指定填写：
+构造 spec（确保每个任务的 `write_scope` 严格互斥，`dispatch-batch` 会自动做路径与父子目录重叠校验，冲突即报 `WRITE_SCOPE_CONFLICT`）。`model_hint` 默认 `"Astra 6.3 Ultra"`，也可按任务难度覆盖为其他档位（如 `"Astra 6.3 high"`、`"Astra 6.3 max"`）：
 
 ```json
 {
   "batch_id": "batch-01",
-  "model_hint": "Astra 6.3",
+  "model_hint": "Astra 6.3 Ultra",
   "tasks": [
     {
       "task_id": "task-a",
@@ -65,7 +67,7 @@ $CLI dots --limit 20 [--account <name>]
 
 ### Step 2：落盘契约、自动分波并派发（支持 `--dry-run` 预检）
 
-`dispatch-batch` 会自动在 `<cwd>/.agent-bridge/` 下生成 `batches/<batch_id>/manifest.json`、`batches/<batch_id>/tasks/<task_id>.md`（5 段式契约）与 `results/<batch_id>/`，按 Least-In-Flight 策略分配给健康账号池，并按每账号 `min(maxConcurrency, 6)`（硬上限 `<= 6`）自动分波派发（每波只发 **1 条**结构化提示词；单任务波次自动改为直执模式不拉子代理）。若某波遇到 `429`/`401`，自动冷却该账号并将该波及后续未发波次整体故障转移到健康账号并按目标账号上限重新分波：
+`dispatch-batch` 会自动在 `<cwd>/.agent-bridge/` 下生成 `batches/<batch_id>/manifest.json`、`batches/<batch_id>/tasks/<task_id>.md`（5 段式契约）与 `results/<batch_id>/`，按 Least-In-Flight 策略分配给健康账号池，并按每账号 `min(maxConcurrency, 6)`（硬上限 `<= 6`）自动分波派发（每波只发 **1 条**带纯传话筒外框的提示词，由房间内唯一主理人接手并统筹执行或再拆下级子代理）。若某波遇到 `429`/`401`，自动冷却该账号并将该波及后续未发波次整体故障转移到健康账号并按目标账号上限重新分波：
 
 ```bash
 # 先 dry-run 检查路径、账号分配与每账号分波计划

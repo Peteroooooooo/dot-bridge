@@ -8,7 +8,7 @@
 
 ## 一句话思路
 
-**让 Claude Code / 你的本地 Agent 当“项目经理”（拆活、验收），让 Dot 里的 Astra 当“并发施工队”（同时改多个模块）；聊天框只用来喊一声开工，任务单和完工报告全走本地硬盘。**
+**让 Claude Code / 你的本地 Agent 当“项目经理”（拆活、验收），Dot 主对话框只做“纯传话筒”（禁止干活、改写或缩写），把所有消息与任务原封不动转给房间里唯一的 `Astra 6.3 Ultra` 主理人，再由主理人统筹执行或并发拉起下级子代理；任务单和完工报告全走本地硬盘。**
 
 ---
 
@@ -20,7 +20,7 @@ Dot 只有一个聊天框。如果让 5～10 个子代理同时把大段代码�
 | --- | --- | --- | --- |
 | 1. 划地盘 | 本地派单前 | 检查每个任务的 `write_scope`（允许改的文件/目录） | 只要路径重叠（含父子目录）直接拦下，防止并发改炸同一个文件 |
 | 2. 写任务单 | 本地硬盘 | 为每个任务单独生成 `.agent-bridge/batches/<批次>/tasks/<任务>.md` | 每个子代理只看自己的说明书，上下文干净不串台 |
-| 3. 分波喊开工 | Dot 聊天框 | 按账号自动分波（单波硬上限 `<= 6`），每波只发 **1 条简短消息**让 `Astra 6.3` 拉起子代理领任务 | 聊天框不刷屏，单次并发不超 Dot 上限，且请求极低频 |
+| 3. 纯透传喊开工 | Dot 聊天框 | 按账号自动分波（单波硬上限 `<= 6`），每波只发 **1 条**带传话筒外框的消息，强制 Dot 原样转给唯一 `Astra 6.3 Ultra` 主理人统筹或再拆下级子代理 | 聊天框不刷屏、不被 Dot 主对话框擅自改写/执行，请求极低频 |
 | 4. 写盘交差 | 本地硬盘 | 子代理先写 `.tmp` 再改名为 `results/<批次>/<任务>.json`，`watch-batch` 盯目录收齐（含拒派早停） | 避免读到半截文件，收齐自动退出；若 Dot 明确拒派立刻提前中止，不干等超时 |
 
 ### 举个实在例子（10 个任务 + 2 个账号）
@@ -80,12 +80,12 @@ $CLI dots --account default --limit 5
 
 ### 2. 写任务清单 & 派活收口
 
-准备一个 `batch-spec.json`（`model_hint` 默认 `"Astra 6.3"`，**可直接指定思考档位**，比如 `"Astra 6.3 high"`、`"Astra 6.3 max"`、`"Astra 6.3 ultra"`）：
+准备一个 `batch-spec.json`（`model_hint` 默认 `"Astra 6.3 Ultra"`，也可按需指定其他档位如 `"Astra 6.3 high"`、`"Astra 6.3 max"`）：
 
 ```json
 {
   "batch_id": "feat-01",
-  "model_hint": "Astra 6.3",
+  "model_hint": "Astra 6.3 Ultra",
   "tasks": [
     {
       "task_id": "T01",
@@ -130,7 +130,8 @@ $CLI watch-batch --batch feat-01 --cwd "/path/to/repo" --timeout 600 --fallback-
 | `auth list` | 查看账号池脱敏状态（有效期、并发上限、是否冷却） |
 | `auth add / use / remove` | 导入并自动绑定 `room_id`、切换默认、删除账号 |
 | `dots --account <名>` | 列出该账号下的 Dot 及 `room_id` |
-| `dispatch-batch --spec <文件> --cwd <目录>` | 校验写边界、生成任务单、按账号池自动分波（`<= 6`/波）批量派活 |
+| `send --room <id> --text <消息> [--model <档位>] [--raw]` | 默认套纯传话筒外框原样转交唯一 `Astra 6.3 Ultra` 主理人；加 `--raw` 直接发给 Dot 主对话框 |
+| `dispatch-batch --spec <文件> --cwd <目录>` | 校验写边界、生成任务单、按账号池自动分波（`<= 6`/波）经纯传话筒转交主理人批量派活 |
 | `watch-batch --batch <批次> --cwd <目录> [--strict]` | 默认收齐退出 `0`；严格校验失败（`batch_failed`）、拒派或超时退出 `1` |
 | `npm test` | 运行本地全套单测 |
 

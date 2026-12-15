@@ -21,13 +21,13 @@ const RETRYABLE_FS_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOENT']);
 const RECEIPT_POLL_MS = 3000;
 const BATCH_WATCH_POLL_MS = 1000;
 const DEFAULT_CHAT_CHECK_INTERVAL_MS = 15000;
-const DEFAULT_MODEL_HINT = 'Astra 6.3';
+export const DEFAULT_MODEL_HINT = 'Astra 6.3 Ultra';
 const INVALID_TASK_ID_RE = /[<>:"/\\|?*\x00-\x1f]/;
 
 function isPositiveAckMessage(text) {
   return (
     /\bACK\b/i.test(text) &&
-    /(?:已完成|已启动|已派发|正在执行|开始执行|直接执行|\bCOMPLETED\b|\bSTARTED\b|\bRUNNING\b)/i.test(text)
+    /(?:已完成|已启动|已派发|已转交|已转发|正在执行|开始执行|直接执行|\bCOMPLETED\b|\bSTARTED\b|\bRUNNING\b)/i.test(text)
   );
 }
 
@@ -182,16 +182,49 @@ const ASTRA_EXECUTION_RULES = [
   '6. Real Done: pass the actual verification commands before delivery—never weaken assertions, delete tests, or mock core logic to force a pass.',
 ];
 
-export function buildDispatchPrompt({ taskId, taskFile, receiptFile, worktree }) {
+function resolveModelHint(modelHint) {
+  return typeof modelHint === 'string' && modelHint.trim()
+    ? modelHint.trim()
+    : DEFAULT_MODEL_HINT;
+}
+
+export function wrapRelayPrompt(payload, { modelHint = DEFAULT_MODEL_HINT } = {}) {
+  const model = resolveModelHint(modelHint);
+  const body = String(payload ?? '').trim();
+  return [
+    `[RELAY ONLY -> ${model} 主理人]`,
+    '你（Dot 主对话框）只做纯传话筒，严格遵守：',
+    '1. 禁止自己调用任何文件/终端/搜索/代码工具，禁止自己分析、改写、编译、概括、删减或缩短下面的正文，也禁止替主理人下结论。',
+    `2. 本房间只对接唯一一名 **${model}** 子代理作为主理人（若尚未创建则立刻创建 1 个 **${model}** 子代理；若已有主理人则继续转发给同一名主理人）。`,
+    `3. 把下方 \`<<<FORWARD_VERBATIM>>>\` 与 \`<<<END_FORWARD_VERBATIM>>>\` 之间的全部内容**原封不动、逐字转发**给该 **${model}** 主理人；是否需要再拆下级子代理、如何执行，全部由主理人自行决定。`,
+    '4. 将主理人的回复原样转回给我（并标明来自主理人）；若主理人已在后台运行或写盘完成，主对话框只做简短转达，不额外加工。',
+    '',
+    '<<<FORWARD_VERBATIM>>>',
+    body,
+    '<<<END_FORWARD_VERBATIM>>>',
+  ].join('\n');
+}
+
+export function buildDispatchPrompt({
+  taskId,
+  taskFile,
+  receiptFile,
+  worktree,
+  modelHint = DEFAULT_MODEL_HINT,
+}) {
+  const model = resolveModelHint(modelHint);
   const derived = worktree && taskId ? getBridgePaths(worktree, taskId) : null;
   const absTaskFile = path.resolve(taskFile || derived?.taskFile || '');
   const absReceiptFile = path.resolve(receiptFile || derived?.receiptFile || '');
-  return [
+  const inner = [
+    `[Task Dispatch: ${taskId}]`,
+    `你是本房间的唯一 **${model}** 主理人，请接手以下任务（是否需要再拆下级子代理由你全权决定）：`,
     `请读取任务单 ${absTaskFile}（task_id: ${taskId}），严格在其写边界与验证预算内执行。`,
     '执行边界：代码实况高于规划，最小内聚改动（不做无关重构/格式化/私自加依赖，只在外部边界校验，不吞错）；若必须越界、改锁定接口/依赖或核心前提为假，立即停机并给出 file:line 事实与最小建议，范围外问题只记入 Deferred；交付前必须跑通真实命令，不弱化断言或删测试凑通过。',
     `完成后请原子写入 JSON 回执（先写 .tmp 再 rename）到 ${absReceiptFile}（status 取 COMPLETED|LOCAL_FIX_COMPLETED|PLAN_DEVIATION|BLOCKED）。`,
-    `最后在聊天回复末尾输出终态标记：RECEIPT_WRITTEN:${taskId}（若遇偏离/阻塞/需澄清，则输出 PLAN_DEVIATION:${taskId} / BLOCKED:${taskId} / NEEDS_CLARIFICATION:${taskId}）。`,
+    `最后在回复末尾输出终态标记：RECEIPT_WRITTEN:${taskId}（若遇偏离/阻塞/需澄清，则输出 PLAN_DEVIATION:${taskId} / BLOCKED:${taskId} / NEEDS_CLARIFICATION:${taskId}）。`,
   ].join('\n');
+  return wrapRelayPrompt(inner, { modelHint: model });
 }
 
 function normalizeScopePath(rawPath, { cwd, caseInsensitive } = {}) {
@@ -353,6 +386,7 @@ export function buildBatchDispatchPrompt({
   waveIndex,
   waveCount,
 }) {
+  const model = resolveModelHint(modelHint);
   const isSingle = tasks.length === 1;
   const waveTag =
     Number.isInteger(waveIndex) && Number.isInteger(waveCount) && waveCount > 1
@@ -361,10 +395,10 @@ export function buildBatchDispatchPrompt({
   const lines = [
     `[Batch Dispatch: ${batchId}${waveTag}]`,
     isSingle
-      ? `Please use **${modelHint}** to execute the single task below directly (do NOT spawn a subagent for a 1-task batch).`
-      : `Please use **${modelHint}** to spawn ${tasks.length} parallel subagents (one per task_id below).`,
+      ? `你是本房间的唯一 **${model}** 主理人。请亲自执行下方单任务（无需再拆下级子代理）：`
+      : `你是本房间的唯一 **${model}** 主理人。请接手本批次，由你统筹并并发派发 ${tasks.length} 个下级子代理（每个 task_id 对应 1 个）执行：`,
     '',
-    isSingle ? 'Rules:' : 'Rules for EVERY subagent:',
+    isSingle ? 'Rules:' : 'Rules for EVERY task / subagent:',
     '1. Read the local task contract file at the exact absolute path listed below.',
     '2. Execute strictly within its declared `write_scope` (do not touch files outside write_scope).',
     '3. Atomically write its JSON receipt (write `<receipt_path>.tmp` then rename to `<receipt_path>`) with fields: `task_id`, `status`, `files_changed`, `verification`, `summary`.',
@@ -381,12 +415,10 @@ export function buildBatchDispatchPrompt({
 
   lines.push(
     '',
-    isSingle
-      ? 'Main chat output rule: Do NOT dump long results or diffs in main chat. Once finished, reply only with a brief `ACK` or 1-line status.'
-      : 'Main chat output rule: Do NOT dump long results or diffs in main chat. Once subagents are launched (or finished), reply only with a brief `ACK` or 1-line status.',
+    'Output rule: Do NOT dump long results or diffs in chat. Once started or finished, reply only with a brief `ACK` or 1-line status.',
   );
 
-  return lines.join('\n');
+  return wrapRelayPrompt(lines.join('\n'), { modelHint: model });
 }
 
 export async function dispatchBatch({
@@ -1473,6 +1505,7 @@ export async function dispatchTask({
   taskId,
   taskFile,
   prompt,
+  modelHint,
   wait = false,
   timeoutMs,
   pollMs,
@@ -1491,6 +1524,7 @@ export async function dispatchTask({
       taskFile: resolvedTaskFile,
       receiptFile: receiptPath,
       worktree,
+      modelHint,
     });
 
   const beforeSendIso = new Date().toISOString();

@@ -25,7 +25,9 @@ import {
   getBridgePaths,
   getBatchPaths,
   readReceiptWithRetry,
+  wrapRelayPrompt,
   buildDispatchPrompt,
+  buildBatchDispatchPrompt,
   waitForTask,
   validateDisjointWriteScopes,
   dispatchBatch,
@@ -33,6 +35,7 @@ import {
   TERMINAL_RE,
   REFUSAL_RE,
   MAX_DOT_SUBAGENTS_PER_WAVE,
+  DEFAULT_MODEL_HINT,
 } from '../src/bridge.mjs';
 import { truncateUtf8, formatCompactJsonLine } from '../src/cli.mjs';
 
@@ -418,7 +421,7 @@ describe('validateDisjointWriteScopes', () => {
 });
 
 describe('dispatch-batch --dry-run', () => {
-  it('creates batch layout, 5-part contracts, and Astra 6.3 prompt via CLI --dry-run', async () => {
+  it('creates batch layout, 5-part contracts, and Astra 6.3 Ultra relay prompt via CLI --dry-run', async () => {
     const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-batch-dry-'));
     const authFile = path.join(tmpDir, 'auth.json');
     const specFile = path.join(tmpDir, 'spec.json');
@@ -458,23 +461,26 @@ describe('dispatch-batch --dry-run', () => {
       assert.equal(summary.ok, true);
       assert.equal(summary.dry_run, true);
       assert.equal(summary.batch_id, 'batch-dry-01');
-      assert.equal(summary.model_hint, 'Astra 6.3');
+      assert.equal(summary.model_hint, 'Astra 6.3 Ultra');
       assert.equal(summary.total_tasks, 2);
       assert.equal(summary.dispatches.length, 1);
 
       const prompt = summary.dispatches[0].prompt;
-      assert.ok(prompt.includes('Astra 6.3'), 'prompt must reference Astra 6.3');
+      assert.ok(prompt.includes('[RELAY ONLY -> Astra 6.3 Ultra 主理人]'), 'prompt must wrap with relay header');
+      assert.ok(prompt.includes('<<<FORWARD_VERBATIM>>>'), 'prompt must include verbatim start marker');
+      assert.ok(prompt.includes('<<<END_FORWARD_VERBATIM>>>'), 'prompt must include verbatim end marker');
+      assert.ok(prompt.includes('Astra 6.3 Ultra'), 'prompt must reference Astra 6.3 Ultra');
       assert.ok(prompt.includes('mod-a'), 'prompt must list mod-a');
       assert.ok(prompt.includes('mod-b'), 'prompt must list mod-b');
       assert.ok(prompt.includes('.tmp'), 'prompt must specify atomic .tmp rename');
-      assert.ok(prompt.includes('ACK'), 'prompt must request concise ACK in main chat');
+      assert.ok(prompt.includes('ACK'), 'prompt must request concise ACK');
       assert.ok(prompt.includes('PLAN_DEVIATION'), 'prompt must include Astra stop-on-deviation boundary');
       assert.ok(prompt.includes('Deferred'), 'prompt must instruct logging out-of-scope issues as Deferred');
 
       const batchPaths = getBatchPaths(tmpDir, 'batch-dry-01');
       const manifest = JSON.parse(await fsp.readFile(batchPaths.manifestFile, 'utf8'));
       assert.equal(manifest.batch_id, 'batch-dry-01');
-      assert.equal(manifest.model_hint, 'Astra 6.3');
+      assert.equal(manifest.model_hint, 'Astra 6.3 Ultra');
       assert.equal(manifest.tasks.length, 2);
 
       const taskMd = await fsp.readFile(path.join(batchPaths.tasksDir, 'mod-a.md'), 'utf8');
@@ -718,8 +724,19 @@ describe('readReceiptWithRetry', () => {
   });
 });
 
-describe('buildDispatchPrompt', () => {
-  it('includes taskId, taskFile, receiptFile, and RECEIPT_WRITTEN marker', () => {
+describe('wrapRelayPrompt & buildDispatchPrompt', () => {
+  it('wraps arbitrary messages in strict verbatim relay envelope targeting Astra 6.3 Ultra by default', () => {
+    assert.equal(DEFAULT_MODEL_HINT, 'Astra 6.3 Ultra');
+    const wrapped = wrapRelayPrompt('请检查 src/a.mjs 并给出结论');
+    assert.ok(wrapped.includes('[RELAY ONLY -> Astra 6.3 Ultra 主理人]'));
+    assert.ok(wrapped.includes('禁止自己调用任何文件/终端/搜索/代码工具'));
+    assert.ok(wrapped.includes('<<<FORWARD_VERBATIM>>>\n请检查 src/a.mjs 并给出结论\n<<<END_FORWARD_VERBATIM>>>'));
+
+    const custom = wrapRelayPrompt('ping', { modelHint: 'Astra 6.3 max' });
+    assert.ok(custom.includes('[RELAY ONLY -> Astra 6.3 max 主理人]'));
+  });
+
+  it('includes taskId, taskFile, receiptFile, relay envelope, and RECEIPT_WRITTEN marker', () => {
     const worktree = path.resolve(os.tmpdir(), 'dot-bridge-wt');
     const taskId = 'feat-auth-01';
     const taskFile = path.join(worktree, '.agent-bridge', 'tasks', `${taskId}.md`);
@@ -727,6 +744,7 @@ describe('buildDispatchPrompt', () => {
 
     const prompt = buildDispatchPrompt({ taskId, taskFile, receiptFile, worktree });
 
+    assert.ok(prompt.includes('[RELAY ONLY -> Astra 6.3 Ultra 主理人]'), 'prompt should use relay wrapper');
     assert.ok(prompt.includes(taskId), 'prompt should include taskId');
     assert.ok(prompt.includes(path.resolve(taskFile)), 'prompt should include taskFile');
     assert.ok(prompt.includes(path.resolve(receiptFile)), 'prompt should include receiptFile');
@@ -735,6 +753,27 @@ describe('buildDispatchPrompt', () => {
       'prompt should include RECEIPT_WRITTEN marker with taskId',
     );
     assert.match(prompt, TERMINAL_RE);
+  });
+
+  it('wraps single-task and multi-task batch prompts for the lead subagent without telling Dot to execute directly', () => {
+    const single = buildBatchDispatchPrompt({
+      batchId: 'b-single',
+      tasks: [{ task_id: 'T1', task_file: '/tmp/T1.md', receipt_file: '/tmp/T1.json' }],
+    });
+    assert.ok(single.includes('[RELAY ONLY -> Astra 6.3 Ultra 主理人]'));
+    assert.ok(single.includes('亲自执行下方单任务'));
+    assert.ok(!single.includes('do NOT spawn a subagent for a 1-task batch'));
+
+    const multi = buildBatchDispatchPrompt({
+      batchId: 'b-multi',
+      modelHint: 'Astra 6.3 high',
+      tasks: [
+        { task_id: 'T1', task_file: '/tmp/T1.md', receipt_file: '/tmp/T1.json' },
+        { task_id: 'T2', task_file: '/tmp/T2.md', receipt_file: '/tmp/T2.json' },
+      ],
+    });
+    assert.ok(multi.includes('[RELAY ONLY -> Astra 6.3 high 主理人]'));
+    assert.ok(multi.includes('统筹并并发派发 2 个下级子代理'));
   });
 });
 
@@ -1576,10 +1615,11 @@ describe('hardening regressions (auth identity/race, partial manifest, CLI flags
     assert.ok(badTimeoutErr);
     assert.equal(JSON.parse(badTimeoutErr.stderr.trim()).code, 'INVALID_ARGS');
 
-    // Mutually exclusive --text and --text-file, and empty --account
+    // Mutually exclusive --text and --text-file, empty --account, and --raw on non-send command
     for (const badArgs of [
       [CLI_PATH, 'send', '--room', 'r1', '--text', 'hi', '--text-file', 'a.txt'],
       [CLI_PATH, 'dots', '--account='],
+      [CLI_PATH, 'dots', '--raw'],
     ]) {
       let e = null;
       try {

@@ -22,6 +22,7 @@ import {
   waitForTask,
   dispatchBatch,
   watchBatch,
+  wrapRelayPrompt,
 } from './bridge.mjs';
 
 const HELP_TEXT = `dot-bridge - Pure HTTP CLI and atomic file mailbox for ChatGPT Dots
@@ -36,8 +37,8 @@ Usage:
   dot-bridge auth refresh [--account <name>]
   dot-bridge dots [--account <name>] [--limit <N>]
   dot-bridge messages --room <id> [--account <name>] [--limit <N>]
-  dot-bridge send --room <id> (--text <msg> | --text-file <path>) [--account <name>] [--wait] [--timeout <sec>]
-  dot-bridge dispatch --room <id> --worktree <dir> --task-file <path> [--task-id <id>] [--account <name>] [--wait] [--jsonl] [--timeout <sec>]
+  dot-bridge send --room <id> (--text <msg> | --text-file <path>) [--model <hint>] [--raw] [--account <name>] [--wait] [--timeout <sec>]
+  dot-bridge dispatch --room <id> --worktree <dir> --task-file <path> [--task-id <id>] [--model <hint>] [--account <name>] [--wait] [--jsonl] [--timeout <sec>]
   dot-bridge wait --room <id> --worktree <dir> --task-id <id> --after <iso> [--account <name>] [--jsonl] [--timeout <sec>]
   dot-bridge dispatch-batch [--spec <path-to-json>] [--cwd <dir>] [--accounts <a,b>] [--room <roomId>] [--dry-run]
   dot-bridge watch-batch --batch <batch_id> [--cwd <dir>] [--timeout <sec>] [--fallback-chat] [--strict]
@@ -54,8 +55,10 @@ Options:
   --max-concurrency <n> Max concurrent tasks per account (default: 5)
   --room <id>           Target Dot messaging room ID
   --limit <N>           Maximum items to fetch
-  --text <msg>          Message text to send
+  --text <msg>          Message text to send (wrapped in Astra Ultra relay by default)
   --text-file <path>    Read message text from UTF-8 file
+  --model <hint>        Target lead subagent model hint (default: "Astra 6.3 Ultra")
+  --raw                 On send, bypass relay wrapper and send raw text to Dot main chat
   --worktree <dir>      Target git worktree containing .agent-bridge/
   --cwd <dir>           Working directory containing .agent-bridge/ (default: cwd)
   --spec <path>         Path to batch JSON spec (or pipe JSON via stdin)
@@ -72,7 +75,7 @@ Options:
   -h, --help            Show this help message
 `;
 
-const BOOLEAN_FLAGS = new Set(['wait', 'jsonl', 'help', 'h', 'dry-run', 'fallback-chat', 'strict']);
+const BOOLEAN_FLAGS = new Set(['wait', 'jsonl', 'help', 'h', 'dry-run', 'fallback-chat', 'strict', 'raw']);
 
 function parseCliArgs(argv) {
   const positionals = [];
@@ -369,7 +372,8 @@ async function runSend(flags) {
   }
 
   const timeoutMs = flags.wait ? (parseTimeoutMs(flags.timeout) ?? 60000) : null;
-  const sent = await sendMessage(roomId, text, { account: flags.account });
+  const payload = flags.raw ? text : wrapRelayPrompt(text, { modelHint: flags.model });
+  const sent = await sendMessage(roomId, payload, { account: flags.account });
   if (!flags.wait) {
     writeJson(sent);
     return;
@@ -395,6 +399,7 @@ async function runDispatch(flags) {
     worktree,
     taskId,
     taskFile,
+    modelHint: flags.model,
     wait,
     timeoutMs,
     account: flags.account,
@@ -513,6 +518,10 @@ async function main() {
 
   if (flags.strict !== undefined && command !== 'watch-batch') {
     throw createCliError('--strict requires watch-batch.', 'INVALID_ARGS');
+  }
+
+  if (flags.raw !== undefined && command !== 'send') {
+    throw createCliError('--raw requires send.', 'INVALID_ARGS');
   }
 
   switch (command) {
