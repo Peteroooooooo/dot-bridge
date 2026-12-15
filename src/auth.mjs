@@ -83,6 +83,57 @@ function normalizeCookieString(text) {
     .trim();
 }
 
+export function mergeSetCookies(existingCookieHeader, setCookieHeaders = []) {
+  const pairs = new Map();
+  if (typeof existingCookieHeader === 'string' && existingCookieHeader.trim()) {
+    for (const part of normalizeCookieString(existingCookieHeader).split(';')) {
+      const eq = part.indexOf('=');
+      if (eq === -1) continue;
+      const name = part.slice(0, eq).trim();
+      const value = part.slice(eq + 1).trim();
+      if (name && value !== '') {
+        pairs.set(name, value);
+      }
+    }
+  }
+
+  const list = Array.isArray(setCookieHeaders) ? setCookieHeaders : [];
+  for (const raw of list) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const segments = raw.split(';');
+    const first = segments[0] ?? '';
+    const eq = first.indexOf('=');
+    if (eq === -1) continue;
+    const name = first.slice(0, eq).trim();
+    const value = first.slice(eq + 1).trim();
+    if (!name) continue;
+
+    let expired = value === '';
+    for (let i = 1; i < segments.length && !expired; i++) {
+      const attr = segments[i].trim();
+      const attrEq = attr.indexOf('=');
+      if (attrEq === -1) continue;
+      const attrName = attr.slice(0, attrEq).trim().toLowerCase();
+      const attrVal = attr.slice(attrEq + 1).trim();
+      if (attrName === 'max-age') {
+        const secs = Number(attrVal);
+        if (Number.isFinite(secs) && secs <= 0) expired = true;
+      } else if (attrName === 'expires') {
+        const expMs = Date.parse(attrVal);
+        if (Number.isFinite(expMs) && expMs <= Date.now()) expired = true;
+      }
+    }
+
+    if (expired) {
+      pairs.delete(name);
+    } else {
+      pairs.set(name, value);
+    }
+  }
+
+  return Array.from(pairs.entries(), ([k, v]) => `${k}=${v}`).join('; ');
+}
+
 export function decodeJwtPayload(jwt) {
   if (!jwt || typeof jwt !== 'string') return null;
   const parts = jwt.split('.');
@@ -468,7 +519,8 @@ export async function refreshSession(authOverrideOrAccount, opts = {}) {
     );
   }
 
-  const res = await fetch(SESSION_URL, {
+  const fetchFn = typeof opts.fetchFn === 'function' ? opts.fetchFn : fetch;
+  const res = await fetchFn(SESSION_URL, {
     method: 'GET',
     headers: {
       cookie: cookieHeader,
@@ -518,12 +570,17 @@ export async function refreshSession(authOverrideOrAccount, opts = {}) {
     );
   }
 
+  const setCookies =
+    typeof res.headers?.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+  const nextCookieHeader =
+    setCookies.length > 0 ? mergeSetCookies(cookieHeader, setCookies) : cookieHeader;
+
   const jwtPayload = decodeJwtPayload(accessToken);
   const accountId =
     session?.account?.id ??
     jwtPayload?.['https://api.openai.com/auth']?.chatgpt_account_id ??
     jwtPayload?.chatgpt_account_id ??
-    extractCookieValue(cookieHeader, '_account') ??
+    extractCookieValue(nextCookieHeader, '_account') ??
     current.accountId ??
     null;
 
@@ -542,8 +599,8 @@ export async function refreshSession(authOverrideOrAccount, opts = {}) {
     if (!freshRec || cookiesChanged || accountChanged) {
       return {
         ...current,
-        cookies: cookieHeader,
-        cookieHeader,
+        cookies: nextCookieHeader,
+        cookieHeader: nextCookieHeader,
         accessToken,
         accountId,
         expiresAt,
@@ -556,6 +613,7 @@ export async function refreshSession(authOverrideOrAccount, opts = {}) {
       freshRec.cooldownReason === 'AUTH_EXPIRED' || freshRec.cooldownReason === 'http_401';
     const merged = normalizeAccountRecord({
       ...freshRec,
+      cookies: nextCookieHeader,
       accessToken,
       accountId: accountId ?? freshRec.accountId ?? null,
       expiresAt,
@@ -570,8 +628,8 @@ export async function refreshSession(authOverrideOrAccount, opts = {}) {
 
   const updated = {
     ...current,
-    cookies: cookieHeader,
-    cookieHeader,
+    cookies: nextCookieHeader,
+    cookieHeader: nextCookieHeader,
     accessToken,
     accountId,
     expiresAt,
@@ -604,16 +662,27 @@ export async function addAccount(
   let parsedRoomId = null;
   let source = null;
 
-  const inputFile = file || cookieFile;
-  if (inputFile) {
-    const resolvedPath = path.resolve(inputFile);
+  if (file) {
+    const resolvedPath = path.resolve(file);
     const rawText = fs.readFileSync(resolvedPath, 'utf8');
     const parsed = parseCookieInput(rawText);
-    cookieHeader = parsed.cookieHeader;
-    parsedAccountId = parsed.accountIdFromCookie;
-    parsedToken = parsed.accessToken;
-    parsedRoomId = parsed.roomId;
+    if (parsed.cookieHeader) cookieHeader = parsed.cookieHeader;
+    if (parsed.accountIdFromCookie) parsedAccountId = parsed.accountIdFromCookie;
+    if (parsed.accessToken) parsedToken = parsed.accessToken;
+    if (parsed.roomId) parsedRoomId = parsed.roomId;
     source = resolvedPath;
+  }
+  if (cookieFile) {
+    const resolvedCookiePath = path.resolve(cookieFile);
+    const rawCookieText = fs.readFileSync(resolvedCookiePath, 'utf8');
+    const parsed = parseCookieInput(rawCookieText);
+    if (parsed.cookieHeader) cookieHeader = parsed.cookieHeader;
+    if (!parsedAccountId && parsed.accountIdFromCookie) {
+      parsedAccountId = parsed.accountIdFromCookie;
+    }
+    if (!parsedToken && parsed.accessToken) parsedToken = parsed.accessToken;
+    if (!parsedRoomId && parsed.roomId) parsedRoomId = parsed.roomId;
+    if (!source) source = resolvedCookiePath;
   }
 
   const finalToken = (typeof token === 'string' && token.trim() ? token.trim() : null) ?? parsedToken;

@@ -51,6 +51,7 @@ $CLI dots --limit 20 [--account <name>]
 {
   "batch_id": "batch-01",
   "model_hint": "Astra 6.3 Ultra",
+  "shared_context": "可选：所有子任务共享的项目背景、约束与验收口径（自动落盘为 shared.md）",
   "tasks": [
     {
       "task_id": "task-a",
@@ -65,16 +66,19 @@ $CLI dots --limit 20 [--account <name>]
 }
 ```
 
-### Step 2：落盘契约、自动分波并派发（支持 `--dry-run` 预检）
+### Step 2：落盘契约、自动分波并派发（支持 `--dry-run` 预检与 `--shared-file`）
 
-`dispatch-batch` 会自动在 `<cwd>/.agent-bridge/` 下生成 `batches/<batch_id>/manifest.json`、`batches/<batch_id>/tasks/<task_id>.md`（5 段式契约）与 `results/<batch_id>/`，按 Least-In-Flight 策略分配给健康账号池，并按每账号 `min(maxConcurrency, 6)`（硬上限 `<= 6`）自动分波派发（每波只发 **1 条**带纯传话筒外框的提示词，由房间内唯一主理人接手并统筹执行或再拆下级子代理）。若某波遇到 `429`/`401`，自动冷却该账号并将该波及后续未发波次整体故障转移到健康账号并按目标账号上限重新分波：
+`dispatch-batch` 会自动在 `<cwd>/.agent-bridge/` 下生成 `batches/<batch_id>/manifest.json`、可选的 `batches/<batch_id>/shared.md`（来自 `spec.shared_context` 或 `--shared-file`）、`batches/<batch_id>/tasks/<task_id>.md`（5 段式契约，含可选长报告落盘路径 `results/<batch_id>/<task_id>.md`）与 `results/<batch_id>/`，按 Least-In-Flight 策略分配给健康账号池，并按每账号 `min(maxConcurrency, 6)`（硬上限 `<= 6`）自动分波派发（每波只发 **1 条**带纯传话筒外框的极简路径指针，由房间内唯一主理人接手并统筹执行或再拆下级子代理）。若某波遇到 `429`/`401`，自动冷却该账号并将该波及后续未发波次整体故障转移到健康账号并按目标账号上限重新分波：
 
 ```bash
 # 先 dry-run 检查路径、账号分配与每账号分波计划
-$CLI dispatch-batch --spec "<spec.json>" --cwd "<cwd>" --dry-run
+$CLI dispatch-batch --spec "<spec.json>" --cwd "<cwd>" [--shared-file "<shared.md>"] --dry-run
 
 # 正式派发（可指定 --accounts a,b 或使用全部健康账号）
-$CLI dispatch-batch --spec "<spec.json>" --cwd "<cwd>" [--accounts a,b] [--room <room_id>]
+$CLI dispatch-batch --spec "<spec.json>" --cwd "<cwd>" [--shared-file "<shared.md>"] [--accounts a,b] [--room <room_id>]
+
+# 局部超时/失败/未发送时，仅补跑未完成任务（或用 --tasks 指定单个/多个 task_id），已完成项自动跳过
+$CLI retry-batch --batch "<batch_id>" --cwd "<cwd>" [--tasks id1,id2] [--accounts a,b] [--dry-run]
 ```
 
 ### Step 3：非阻塞监听批次原子回执与拒派早停

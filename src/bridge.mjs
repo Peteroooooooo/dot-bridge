@@ -147,9 +147,10 @@ export function getBatchPaths(cwd, batchId) {
   const batchesDir = path.join(root, 'batches');
   const batchDir = path.join(batchesDir, safeBatchId);
   const tasksDir = path.join(batchDir, 'tasks');
+  const sharedFile = path.join(batchDir, 'shared.md');
   const manifestFile = path.join(batchDir, 'manifest.json');
   const resultsDir = path.join(root, 'results', safeBatchId);
-  return { root, batchesDir, batchDir, tasksDir, manifestFile, resultsDir };
+  return { root, batchesDir, batchDir, tasksDir, sharedFile, manifestFile, resultsDir };
 }
 
 export async function readReceiptWithRetry(receiptFile, retries = 5, delayMs = 60) {
@@ -340,18 +341,38 @@ function formatListOrText(value, emptyFallback = '(none)') {
   return emptyFallback;
 }
 
-export function renderTaskContractMarkdown(task, { batchId, modelHint, receiptFile }) {
+export function renderTaskContractMarkdown(
+  task,
+  { batchId, modelHint, receiptFile, sharedFile = null, reportFile = null },
+) {
   const scopes = Array.isArray(task.write_scope)
     ? task.write_scope
     : task.write_scope
       ? [task.write_scope]
       : [];
 
+  const headerMeta = [
+    `> Batch: \`${batchId}\` | Model Hint: \`${modelHint}\``,
+    ...(sharedFile
+      ? [`> Shared Context: \`${sharedFile}\`（先读此文件获取批次公共背景与全局约束）`]
+      : []),
+    '> 声明：本任务单中的规划与路径描述均为待真实代码验证的假设，请以代码库现状与实际运行结果为唯一事实。',
+  ];
+
+  const reportBlock = reportFile
+    ? [
+        '',
+        '### 长报告落盘（可选，双向文件总线）',
+        `若本任务产出长篇分析、审查报告或设计文档，请先以原子方式（先写 \`${reportFile}.tmp\` 再 rename）写入：`,
+        `\`${reportFile}\``,
+        '然后在 JSON 回执的 `summary` 中写 1–2 句结论并附 `report_file` 路径，切勿在 Dot 聊天框中倾倒长正文。',
+      ]
+    : [];
+
   return [
     `# Task Contract: ${task.task_id}${task.title ? ` — ${task.title}` : ''}`,
     '',
-    `> Batch: \`${batchId}\` | Model Hint: \`${modelHint}\``,
-    '> 声明：本任务单中的规划与路径描述均为待真实代码验证的假设，请以代码库现状与实际运行结果为唯一事实。',
+    ...headerMeta,
     '',
     '## 1. 目标 (Goal)',
     formatListOrText(task.goal, 'Complete the assigned task.'),
@@ -375,6 +396,7 @@ export function renderTaskContractMarkdown(task, { batchId, modelHint, receiptFi
     `\`${receiptFile}\``,
     '',
     '回执 JSON 必须包含字段：`task_id`, `status` (`COMPLETED` | `LOCAL_FIX_COMPLETED` | `PLAN_DEVIATION` | `BLOCKED`), `files_changed`, `verification`, `summary`。',
+    ...reportBlock,
     '',
   ].join('\n');
 }
@@ -383,6 +405,7 @@ export function buildBatchDispatchPrompt({
   batchId,
   modelHint = DEFAULT_MODEL_HINT,
   tasks = [],
+  sharedFile = null,
   waveIndex,
   waveCount,
 }) {
@@ -399,17 +422,24 @@ export function buildBatchDispatchPrompt({
       : `你是本房间的唯一 **${model}** 主理人。请接手本批次，由你统筹并并发派发 ${tasks.length} 个下级子代理（每个 task_id 对应 1 个）执行：`,
     '',
     isSingle ? 'Rules:' : 'Rules for EVERY task / subagent:',
-    '1. Read the local task contract file at the exact absolute path listed below.',
+    sharedFile
+      ? '1. Read the shared context file first, then read the local task contract file at the exact absolute path listed below.'
+      : '1. Read the local task contract file at the exact absolute path listed below.',
     '2. Execute strictly within its declared `write_scope` (do not touch files outside write_scope).',
-    '3. Atomically write its JSON receipt (write `<receipt_path>.tmp` then rename to `<receipt_path>`) with fields: `task_id`, `status`, `files_changed`, `verification`, `summary`.',
+    '3. Atomically write its JSON receipt (write `<receipt_path>.tmp` then rename to `<receipt_path>`) with fields: `task_id`, `status`, `files_changed`, `verification`, `summary` (if producing a long Markdown report, write it atomically to `report_file` instead of chat).',
     ...ASTRA_EXECUTION_RULES,
-    '',
-    'Tasks:',
   ];
 
+  if (sharedFile) {
+    lines.push('', `Shared Context: "${sharedFile}"`);
+  }
+
+  lines.push('', 'Tasks:');
+
   for (const t of tasks) {
+    const reportPart = t.report_file ? ` | report_file="${t.report_file}"` : '';
     lines.push(
-      `- ${t.task_id}: task_file="${t.task_file}" | receipt_file="${t.receipt_file}"`,
+      `- ${t.task_id}: task_file="${t.task_file}" | receipt_file="${t.receipt_file}"${reportPart}`,
     );
   }
 
@@ -421,93 +451,59 @@ export function buildBatchDispatchPrompt({
   return wrapRelayPrompt(lines.join('\n'), { modelHint: model });
 }
 
-export async function dispatchBatch({
-  spec,
-  cwd = process.cwd(),
+async function writeFileAtomic(filePath, content) {
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
+  await fsp.writeFile(tmpPath, content, 'utf8');
+  await fsp.rename(tmpPath, filePath);
+}
+
+async function resolveSharedContextContent(specSharedContext, sharedFilePath) {
+  const parts = [];
+  if (typeof sharedFilePath === 'string' && sharedFilePath.trim()) {
+    const raw = await fsp.readFile(path.resolve(sharedFilePath), 'utf8');
+    if (raw.trim()) parts.push(raw.trim());
+  }
+  if (Array.isArray(specSharedContext)) {
+    const items = specSharedContext.map((s) => String(s ?? '').trim()).filter(Boolean);
+    if (items.length > 0) {
+      parts.push(items.map((item) => `- ${item}`).join('\n'));
+    }
+  } else if (typeof specSharedContext === 'string' && specSharedContext.trim()) {
+    parts.push(specSharedContext.trim());
+  }
+  return parts.join('\n\n');
+}
+
+function normalizeDispatchWaves(dispatches) {
+  const dispatchesByAccount = new Map();
+  for (const d of dispatches) {
+    let list = dispatchesByAccount.get(d.account);
+    if (!list) {
+      list = [];
+      dispatchesByAccount.set(d.account, list);
+    }
+    list.push(d);
+  }
+  for (const list of dispatchesByAccount.values()) {
+    const count = list.length;
+    for (let i = 0; i < count; i++) {
+      list[i].wave_index = i + 1;
+      list[i].wave_count = count;
+    }
+  }
+}
+
+async function executePoolDispatch({
+  batchId,
+  modelHint,
+  tasks,
+  sharedFile = null,
   accounts,
   roomId,
   dryRun = false,
   authFile,
   sendFn = sendMessage,
-} = {}) {
-  if (!spec || typeof spec !== 'object' || !Array.isArray(spec.tasks) || spec.tasks.length === 0) {
-    const err = new Error('Batch spec must include a non-empty "tasks" array.');
-    err.code = 'INVALID_BATCH_SPEC';
-    throw err;
-  }
-
-  const resolvedCwd = path.resolve(cwd);
-  const batchId = validateTaskId(spec.batch_id || `batch-${Date.now()}`);
-  const modelHint =
-    typeof spec.model_hint === 'string' && spec.model_hint.trim()
-      ? spec.model_hint.trim()
-      : DEFAULT_MODEL_HINT;
-
-  const seenTaskIds = new Set();
-  for (const task of spec.tasks) {
-    const id = validateTaskId(task?.task_id);
-    const idKey = id.toLowerCase();
-    if (seenTaskIds.has(idKey)) {
-      const err = new Error(`Duplicate task_id "${id}" in batch "${batchId}".`);
-      err.code = 'DUPLICATE_TASK_ID';
-      throw err;
-    }
-    seenTaskIds.add(idKey);
-  }
-
-  validateDisjointWriteScopes(spec.tasks, { cwd: resolvedCwd });
-
-  const batchPaths = getBatchPaths(resolvedCwd, batchId);
-  try {
-    const existingRaw = await fsp.readFile(batchPaths.manifestFile, 'utf8');
-    const existingManifest = JSON.parse(existingRaw);
-    if (existingManifest?.dry_run !== true) {
-      const err = new Error(
-        `Batch "${batchId}" already exists. Use a new batch_id to avoid consuming stale receipts.`,
-      );
-      err.code = 'BATCH_ALREADY_EXISTS';
-      throw err;
-    }
-  } catch (err) {
-    if (err?.code === 'BATCH_ALREADY_EXISTS') throw err;
-    if (err?.code !== 'ENOENT') {
-      const wrapped = new Error(`Batch "${batchId}" already has an unreadable manifest.`);
-      wrapped.code = 'BATCH_ALREADY_EXISTS';
-      throw wrapped;
-    }
-  }
-  try {
-    const existingResults = await fsp.readdir(batchPaths.resultsDir);
-    if (existingResults.some((f) => f.toLowerCase().endsWith('.json'))) {
-      const err = new Error(
-        `Batch "${batchId}" already has receipt files in ${batchPaths.resultsDir}. Use a new batch_id.`,
-      );
-      err.code = 'BATCH_ALREADY_EXISTS';
-      throw err;
-    }
-  } catch (err) {
-    if (err?.code === 'BATCH_ALREADY_EXISTS') throw err;
-    if (err?.code !== 'ENOENT') throw err;
-  }
-  await fsp.mkdir(batchPaths.tasksDir, { recursive: true });
-  await fsp.mkdir(batchPaths.resultsDir, { recursive: true });
-  await ensureGitignoreHasBridge(resolvedCwd);
-
-  const enrichedTasks = [];
-  for (const task of spec.tasks) {
-    const taskId = validateTaskId(task.task_id);
-    const taskFile = path.join(batchPaths.tasksDir, `${taskId}.md`);
-    const receiptFile = path.join(batchPaths.resultsDir, `${taskId}.json`);
-    const md = renderTaskContractMarkdown(task, { batchId, modelHint, receiptFile });
-    await fsp.writeFile(taskFile, md, 'utf8');
-    enrichedTasks.push({
-      ...task,
-      task_id: taskId,
-      task_file: taskFile,
-      receipt_file: receiptFile,
-    });
-  }
-
+}) {
   let accountStates = buildAccountStates({ accounts, authFile });
   if (accountStates.length === 0 && dryRun) {
     const names = Array.isArray(accounts) && accounts.length > 0 ? accounts : ['default'];
@@ -524,7 +520,7 @@ export async function dispatchBatch({
   }
 
   const stateByName = new Map(accountStates.map((st) => [st.name, st]));
-  const initialAssignment = selectAccountsForTasks(enrichedTasks, accountStates);
+  const initialAssignment = selectAccountsForTasks(tasks, accountStates);
 
   const warnings = [];
   const nowMs = new Date().getTime();
@@ -544,77 +540,21 @@ export async function dispatchBatch({
   }
 
   const dispatches = [];
-  const pendingQueue = Array.from(initialAssignment.entries()).map(([accountName, tasks]) => {
+  const pendingQueue = Array.from(initialAssignment.entries()).map(([accountName, assigned]) => {
     const st = stateByName.get(accountName);
-    if (st) st.inFlight = (st.inFlight ?? 0) + tasks.length;
-    return { accountName, tasks };
+    if (st) st.inFlight = (st.inFlight ?? 0) + assigned.length;
+    return { accountName, tasks: assigned };
   });
-
-  const normalizeDispatchWaves = () => {
-    const dispatchesByAccount = new Map();
-    for (const d of dispatches) {
-      let list = dispatchesByAccount.get(d.account);
-      if (!list) {
-        list = [];
-        dispatchesByAccount.set(d.account, list);
-      }
-      list.push(d);
-    }
-    for (const list of dispatchesByAccount.values()) {
-      const count = list.length;
-      for (let i = 0; i < count; i++) {
-        list[i].wave_index = i + 1;
-        list[i].wave_count = count;
-      }
-    }
-  };
-
-  const buildManifest = (extra = {}) => {
-    const dispatchedSet = extra.partial
-      ? new Set(dispatches.flatMap((d) => d.task_ids))
-      : null;
-    const manifestTasks = dispatchedSet
-      ? enrichedTasks.filter((t) => dispatchedSet.has(t.task_id))
-      : enrichedTasks;
-    return {
-      batch_id: batchId,
-      created_at: new Date().toISOString(),
-      model_hint: modelHint,
-      cwd: resolvedCwd,
-      dry_run: Boolean(dryRun),
-      ...extra,
-      accounts: dispatches.map((d) => ({
-        account: d.account,
-        room_id: d.room_id,
-        wave_index: d.wave_index,
-        wave_count: d.wave_count,
-        task_ids: d.task_ids,
-        message_id: d.message_id,
-        created_at: d.created_at,
-      })),
-      tasks: manifestTasks.map((t) => ({
-        task_id: t.task_id,
-        title: t.title ?? null,
-        write_scope: Array.isArray(t.write_scope)
-          ? t.write_scope
-          : t.write_scope
-            ? [t.write_scope]
-            : [],
-        task_file: t.task_file,
-        receipt_file: t.receipt_file,
-      })),
-    };
-  };
 
   try {
     while (pendingQueue.length > 0) {
-      const { accountName, tasks } = pendingQueue.shift();
-      if (!Array.isArray(tasks) || tasks.length === 0) continue;
+      const { accountName, tasks: accountTasks } = pendingQueue.shift();
+      if (!Array.isArray(accountTasks) || accountTasks.length === 0) continue;
 
       const state = stateByName.get(accountName);
       const targetRoomId = roomId || state?.roomId || null;
       const waveSize = computeWaveSize(state);
-      const waves = chunkIntoWaves(tasks, waveSize);
+      const waves = chunkIntoWaves(accountTasks, waveSize);
 
       if (dryRun) {
         for (let w = 0; w < waves.length; w++) {
@@ -623,6 +563,7 @@ export async function dispatchBatch({
             batchId,
             modelHint,
             tasks: waveTasks,
+            sharedFile,
             waveIndex: w + 1,
             waveCount: waves.length,
           });
@@ -654,6 +595,7 @@ export async function dispatchBatch({
           batchId,
           modelHint,
           tasks: waveTasks,
+          sharedFile,
           waveIndex: w + 1,
           waveCount: waves.length,
         });
@@ -719,23 +661,202 @@ export async function dispatchBatch({
         }
       }
     }
+  } catch (err) {
+    normalizeDispatchWaves(dispatches);
+    if (err && typeof err === 'object') {
+      err._partialDispatches = dispatches;
+      err._warnings = warnings;
+    }
+    throw err;
+  }
+
+  normalizeDispatchWaves(dispatches);
+  return { dispatches, warnings };
+}
+
+function serializeManifestTask(t) {
+  return {
+    task_id: t.task_id,
+    title: t.title ?? null,
+    write_scope: Array.isArray(t.write_scope)
+      ? t.write_scope
+      : t.write_scope
+        ? [t.write_scope]
+        : [],
+    task_file: t.task_file,
+    receipt_file: t.receipt_file,
+    ...(t.report_file ? { report_file: t.report_file } : {}),
+  };
+}
+
+export async function dispatchBatch({
+  spec,
+  cwd = process.cwd(),
+  sharedFile,
+  accounts,
+  roomId,
+  dryRun = false,
+  authFile,
+  sendFn = sendMessage,
+} = {}) {
+  if (!spec || typeof spec !== 'object' || !Array.isArray(spec.tasks) || spec.tasks.length === 0) {
+    const err = new Error('Batch spec must include a non-empty "tasks" array.');
+    err.code = 'INVALID_BATCH_SPEC';
+    throw err;
+  }
+
+  const resolvedCwd = path.resolve(cwd);
+  const batchId = validateTaskId(spec.batch_id || `batch-${Date.now()}`);
+  const modelHint =
+    typeof spec.model_hint === 'string' && spec.model_hint.trim()
+      ? spec.model_hint.trim()
+      : DEFAULT_MODEL_HINT;
+
+  const seenTaskIds = new Set();
+  for (const task of spec.tasks) {
+    const id = validateTaskId(task?.task_id);
+    const idKey = id.toLowerCase();
+    if (seenTaskIds.has(idKey)) {
+      const err = new Error(`Duplicate task_id "${id}" in batch "${batchId}".`);
+      err.code = 'DUPLICATE_TASK_ID';
+      throw err;
+    }
+    seenTaskIds.add(idKey);
+  }
+
+  validateDisjointWriteScopes(spec.tasks, { cwd: resolvedCwd });
+
+  const batchPaths = getBatchPaths(resolvedCwd, batchId);
+  try {
+    const existingRaw = await fsp.readFile(batchPaths.manifestFile, 'utf8');
+    const existingManifest = JSON.parse(existingRaw);
+    if (existingManifest?.dry_run !== true) {
+      const err = new Error(
+        `Batch "${batchId}" already exists. Use a new batch_id (or retry-batch) to avoid consuming stale receipts.`,
+      );
+      err.code = 'BATCH_ALREADY_EXISTS';
+      throw err;
+    }
+  } catch (err) {
+    if (err?.code === 'BATCH_ALREADY_EXISTS') throw err;
+    if (err?.code !== 'ENOENT') {
+      const wrapped = new Error(`Batch "${batchId}" already has an unreadable manifest.`);
+      wrapped.code = 'BATCH_ALREADY_EXISTS';
+      throw wrapped;
+    }
+  }
+  try {
+    const existingResults = await fsp.readdir(batchPaths.resultsDir);
+    if (existingResults.some((f) => f.toLowerCase().endsWith('.json'))) {
+      const err = new Error(
+        `Batch "${batchId}" already has receipt files in ${batchPaths.resultsDir}. Use a new batch_id (or retry-batch).`,
+      );
+      err.code = 'BATCH_ALREADY_EXISTS';
+      throw err;
+    }
+  } catch (err) {
+    if (err?.code === 'BATCH_ALREADY_EXISTS') throw err;
+    if (err?.code !== 'ENOENT') throw err;
+  }
+
+  const sharedContent = await resolveSharedContextContent(spec.shared_context, sharedFile);
+
+  await fsp.mkdir(batchPaths.tasksDir, { recursive: true });
+  await fsp.mkdir(batchPaths.resultsDir, { recursive: true });
+  await ensureGitignoreHasBridge(resolvedCwd);
+
+  let resolvedSharedFile = null;
+  if (sharedContent) {
+    const formattedShared = sharedContent.startsWith('#')
+      ? `${sharedContent}\n`
+      : `# Shared Batch Context: ${batchId}\n\n${sharedContent}\n`;
+    await fsp.writeFile(batchPaths.sharedFile, formattedShared, 'utf8');
+    resolvedSharedFile = batchPaths.sharedFile;
+  }
+
+  const enrichedTasks = [];
+  for (const task of spec.tasks) {
+    const taskId = validateTaskId(task.task_id);
+    const taskFile = path.join(batchPaths.tasksDir, `${taskId}.md`);
+    const receiptFile = path.join(batchPaths.resultsDir, `${taskId}.json`);
+    const reportFile = path.join(batchPaths.resultsDir, `${taskId}.md`);
+    const md = renderTaskContractMarkdown(task, {
+      batchId,
+      modelHint,
+      receiptFile,
+      sharedFile: resolvedSharedFile,
+      reportFile,
+    });
+    await fsp.writeFile(taskFile, md, 'utf8');
+    enrichedTasks.push({
+      ...task,
+      task_id: taskId,
+      task_file: taskFile,
+      receipt_file: receiptFile,
+      report_file: reportFile,
+    });
+  }
+
+  const buildManifest = (dispatches, extra = {}) => {
+    const dispatchedSet = extra.partial
+      ? new Set(dispatches.flatMap((d) => d.task_ids))
+      : null;
+    const manifestTasks = dispatchedSet
+      ? enrichedTasks.filter((t) => dispatchedSet.has(t.task_id))
+      : enrichedTasks;
+    return {
+      batch_id: batchId,
+      created_at: new Date().toISOString(),
+      model_hint: modelHint,
+      cwd: resolvedCwd,
+      dry_run: Boolean(dryRun),
+      ...(resolvedSharedFile ? { shared_file: resolvedSharedFile } : {}),
+      ...extra,
+      accounts: dispatches.map((d) => ({
+        account: d.account,
+        room_id: d.room_id,
+        wave_index: d.wave_index,
+        wave_count: d.wave_count,
+        task_ids: d.task_ids,
+        message_id: d.message_id,
+        created_at: d.created_at,
+      })),
+      tasks: manifestTasks.map(serializeManifestTask),
+    };
+  };
+
+  let dispatches;
+  let warnings;
+  try {
+    ({ dispatches, warnings } = await executePoolDispatch({
+      batchId,
+      modelHint,
+      tasks: enrichedTasks,
+      sharedFile: resolvedSharedFile,
+      accounts,
+      roomId,
+      dryRun,
+      authFile,
+      sendFn,
+    }));
   } catch (dispatchErr) {
-    if (!dryRun && dispatches.length > 0) {
-      normalizeDispatchWaves();
-      const dispatchedTaskIds = dispatches.flatMap((d) => d.task_ids);
+    const partialDispatches = Array.isArray(dispatchErr?._partialDispatches)
+      ? dispatchErr._partialDispatches
+      : [];
+    if (!dryRun && partialDispatches.length > 0) {
+      const dispatchedTaskIds = partialDispatches.flatMap((d) => d.task_ids);
       const dispatchedSet = new Set(dispatchedTaskIds);
-      const unsentTaskIds = enrichedTasks
-        .map((t) => t.task_id)
-        .filter((id) => !dispatchedSet.has(id));
-      const partialManifest = buildManifest({
+      const unsentTasks = enrichedTasks.filter((t) => !dispatchedSet.has(t.task_id));
+      const unsentTaskIds = unsentTasks.map((t) => t.task_id);
+      const partialManifest = buildManifest(partialDispatches, {
         partial: true,
         unsent_task_ids: unsentTaskIds,
+        unsent_tasks: unsentTasks.map(serializeManifestTask),
         dispatch_error: dispatchErr?.message ?? String(dispatchErr),
       });
-      await fsp.writeFile(
+      await writeFileAtomic(
         batchPaths.manifestFile,
         `${JSON.stringify(partialManifest, null, 2)}\n`,
-        'utf8',
       );
       if (dispatchErr && typeof dispatchErr === 'object') {
         dispatchErr.partial_manifest_path = batchPaths.manifestFile;
@@ -746,9 +867,8 @@ export async function dispatchBatch({
     throw dispatchErr;
   }
 
-  normalizeDispatchWaves();
-  const manifest = buildManifest();
-  await fsp.writeFile(batchPaths.manifestFile, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  const manifest = buildManifest(dispatches);
+  await writeFileAtomic(batchPaths.manifestFile, `${JSON.stringify(manifest, null, 2)}\n`);
 
   return {
     ok: true,
@@ -756,8 +876,268 @@ export async function dispatchBatch({
     batch_id: batchId,
     model_hint: modelHint,
     manifest_path: batchPaths.manifestFile,
+    ...(resolvedSharedFile ? { shared_file: resolvedSharedFile } : {}),
     results_dir: batchPaths.resultsDir,
     total_tasks: enrichedTasks.length,
+    dispatches,
+    ...(warnings.length > 0 ? { warnings } : {}),
+  };
+}
+
+export async function retryBatch({
+  batchId,
+  cwd = process.cwd(),
+  taskIds,
+  accounts,
+  roomId,
+  dryRun = false,
+  authFile,
+  sendFn = sendMessage,
+} = {}) {
+  const safeBatchId = validateTaskId(batchId);
+  const resolvedCwd = path.resolve(cwd);
+  const batchPaths = getBatchPaths(resolvedCwd, safeBatchId);
+
+  let manifest;
+  try {
+    const raw = await fsp.readFile(batchPaths.manifestFile, 'utf8');
+    manifest = JSON.parse(raw);
+  } catch (err) {
+    const wrapped = new Error(
+      `Failed to read batch manifest at ${batchPaths.manifestFile}: ${err?.message ?? err}`,
+    );
+    wrapped.code = err instanceof SyntaxError ? 'INVALID_MANIFEST' : 'MANIFEST_NOT_FOUND';
+    throw wrapped;
+  }
+
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    const err = new Error(`Invalid manifest for batch "${safeBatchId}".`);
+    err.code = 'INVALID_MANIFEST';
+    throw err;
+  }
+  if (manifest.dry_run === true) {
+    const err = new Error(
+      `Batch "${safeBatchId}" is a dry-run manifest. Run dispatch-batch without --dry-run instead.`,
+    );
+    err.code = 'INVALID_MANIFEST';
+    throw err;
+  }
+
+  const existingTasks = Array.isArray(manifest.tasks) ? manifest.tasks : [];
+  const unsentTaskEntries = Array.isArray(manifest.unsent_tasks) ? manifest.unsent_tasks : [];
+  const unsentIdsSet = new Set(
+    Array.isArray(manifest.unsent_task_ids) ? manifest.unsent_task_ids : [],
+  );
+
+  const allTasks = [];
+  const taskById = new Map();
+  for (const t of [...existingTasks, ...unsentTaskEntries]) {
+    if (!t?.task_id || taskById.has(t.task_id)) continue;
+    const normalized = {
+      ...t,
+      task_file: t.task_file || path.join(batchPaths.tasksDir, `${t.task_id}.md`),
+      receipt_file: t.receipt_file || path.join(batchPaths.resultsDir, `${t.task_id}.json`),
+      report_file: t.report_file || path.join(batchPaths.resultsDir, `${t.task_id}.md`),
+    };
+    allTasks.push(normalized);
+    taskById.set(normalized.task_id, normalized);
+  }
+
+  // Handle legacy partial manifests that only stored unsent_task_ids without unsent_tasks
+  for (const unsentId of unsentIdsSet) {
+    if (taskById.has(unsentId)) continue;
+    const normalized = {
+      task_id: unsentId,
+      title: null,
+      write_scope: [],
+      task_file: path.join(batchPaths.tasksDir, `${unsentId}.md`),
+      receipt_file: path.join(batchPaths.resultsDir, `${unsentId}.json`),
+      report_file: path.join(batchPaths.resultsDir, `${unsentId}.md`),
+    };
+    allTasks.push(normalized);
+    taskById.set(unsentId, normalized);
+  }
+
+  const toRetry = [];
+  const skippedTaskIds = [];
+
+  if (Array.isArray(taskIds) && taskIds.length > 0) {
+    const requested = Array.from(new Set(taskIds.map((id) => String(id).trim()).filter(Boolean)));
+    for (const id of requested) {
+      const task = taskById.get(id);
+      if (!task) {
+        const err = new Error(`Task "${id}" not found in batch "${safeBatchId}".`);
+        err.code = 'UNKNOWN_TASK_ID';
+        throw err;
+      }
+      toRetry.push(task);
+    }
+    const retrySet = new Set(requested);
+    for (const t of allTasks) {
+      if (!retrySet.has(t.task_id)) skippedTaskIds.push(t.task_id);
+    }
+  } else {
+    for (const task of allTasks) {
+      if (unsentIdsSet.has(task.task_id)) {
+        toRetry.push(task);
+        continue;
+      }
+      try {
+        const receipt = await readReceiptWithRetry(task.receipt_file, 1, 20);
+        if (['COMPLETED', 'LOCAL_FIX_COMPLETED'].includes(receipt?.status)) {
+          skippedTaskIds.push(task.task_id);
+          continue;
+        }
+      } catch {
+        // Missing or unreadable receipt -> retry.
+      }
+      toRetry.push(task);
+    }
+  }
+
+  const modelHint = resolveModelHint(manifest.model_hint);
+
+  if (toRetry.length === 0) {
+    return {
+      ok: true,
+      dry_run: Boolean(dryRun),
+      batch_id: safeBatchId,
+      model_hint: modelHint,
+      manifest_path: batchPaths.manifestFile,
+      results_dir: batchPaths.resultsDir,
+      retried_task_ids: [],
+      skipped_task_ids: skippedTaskIds,
+      dispatches: [],
+      message: 'All tasks already completed.',
+    };
+  }
+
+  for (const task of toRetry) {
+    try {
+      await fsp.access(task.task_file);
+    } catch {
+      const err = new Error(`Task contract file not found for "${task.task_id}": ${task.task_file}`);
+      err.code = 'TASK_FILE_NOT_FOUND';
+      throw err;
+    }
+  }
+
+  let resolvedSharedFile = null;
+  const candidateShared = manifest.shared_file || batchPaths.sharedFile;
+  try {
+    await fsp.access(candidateShared);
+    resolvedSharedFile = candidateShared;
+  } catch {
+    resolvedSharedFile = null;
+  }
+
+  if (!dryRun) {
+    await fsp.mkdir(batchPaths.resultsDir, { recursive: true });
+    for (const task of toRetry) {
+      await fsp.rm(task.receipt_file, { force: true });
+      await fsp.rm(`${task.receipt_file}.tmp`, { force: true });
+      if (task.report_file) {
+        await fsp.rm(task.report_file, { force: true });
+        await fsp.rm(`${task.report_file}.tmp`, { force: true });
+      }
+    }
+  }
+
+  const persistRetryManifest = async (newDispatches, dispatchErr = null) => {
+    if (dryRun || newDispatches.length === 0) return;
+    const sentSet = new Set(newDispatches.flatMap((d) => d.task_ids));
+    const currentTaskIds = new Set(existingTasks.map((t) => t.task_id));
+    const mergedTasks = [...existingTasks];
+    for (const task of toRetry) {
+      if (sentSet.has(task.task_id) && !currentTaskIds.has(task.task_id)) {
+        mergedTasks.push(serializeManifestTask(task));
+        currentTaskIds.add(task.task_id);
+      }
+    }
+    const remainingUnsentIds = Array.from(unsentIdsSet).filter((id) => !sentSet.has(id));
+    const remainingUnsentTasks = unsentTaskEntries.filter((t) => !sentSet.has(t.task_id));
+
+    const retainedAccounts = (Array.isArray(manifest.accounts) ? manifest.accounts : [])
+      .map((acc) => {
+        const keptIds = (Array.isArray(acc.task_ids) ? acc.task_ids : []).filter(
+          (id) => !sentSet.has(id),
+        );
+        return keptIds.length > 0 ? { ...acc, task_ids: keptIds } : null;
+      })
+      .filter(Boolean);
+
+    const updatedManifest = {
+      ...manifest,
+      updated_at: new Date().toISOString(),
+      accounts: [
+        ...retainedAccounts,
+        ...newDispatches.map((d) => ({
+          account: d.account,
+          room_id: d.room_id,
+          wave_index: d.wave_index,
+          wave_count: d.wave_count,
+          task_ids: d.task_ids,
+          message_id: d.message_id,
+          created_at: d.created_at,
+          retry: true,
+        })),
+      ],
+      tasks: mergedTasks,
+    };
+
+    if (remainingUnsentIds.length > 0) {
+      updatedManifest.partial = true;
+      updatedManifest.unsent_task_ids = remainingUnsentIds;
+      if (remainingUnsentTasks.length > 0) {
+        updatedManifest.unsent_tasks = remainingUnsentTasks;
+      }
+      if (dispatchErr) {
+        updatedManifest.dispatch_error = dispatchErr?.message ?? String(dispatchErr);
+      }
+    } else {
+      delete updatedManifest.partial;
+      delete updatedManifest.unsent_task_ids;
+      delete updatedManifest.unsent_tasks;
+      delete updatedManifest.dispatch_error;
+    }
+
+    await writeFileAtomic(batchPaths.manifestFile, `${JSON.stringify(updatedManifest, null, 2)}\n`);
+  };
+
+  let dispatches;
+  let warnings;
+  try {
+    ({ dispatches, warnings } = await executePoolDispatch({
+      batchId: safeBatchId,
+      modelHint,
+      tasks: toRetry,
+      sharedFile: resolvedSharedFile,
+      accounts,
+      roomId,
+      dryRun,
+      authFile,
+      sendFn,
+    }));
+  } catch (dispatchErr) {
+    const partialDispatches = Array.isArray(dispatchErr?._partialDispatches)
+      ? dispatchErr._partialDispatches
+      : [];
+    await persistRetryManifest(partialDispatches, dispatchErr);
+    throw dispatchErr;
+  }
+
+  await persistRetryManifest(dispatches);
+
+  return {
+    ok: true,
+    dry_run: Boolean(dryRun),
+    batch_id: safeBatchId,
+    model_hint: modelHint,
+    manifest_path: batchPaths.manifestFile,
+    ...(resolvedSharedFile ? { shared_file: resolvedSharedFile } : {}),
+    results_dir: batchPaths.resultsDir,
+    retried_task_ids: toRetry.map((t) => t.task_id),
+    skipped_task_ids: skippedTaskIds,
     dispatches,
     ...(warnings.length > 0 ? { warnings } : {}),
   };
@@ -874,6 +1254,9 @@ export async function watchBatch({
   }
 
   const results = strict ? Object.create(null) : {};
+  const reportFiles = strict ? Object.create(null) : {};
+  const reportMeta = () =>
+    Object.keys(reportFiles).length > 0 ? { report_files: reportFiles } : {};
   if (total === 0) {
     return {
       event: 'batch_complete',
@@ -965,11 +1348,22 @@ export async function watchBatch({
           return existing;
         }
         const receiptFile = path.join(batchPaths.resultsDir, `${taskId}.json`);
+        const reportFile = path.join(batchPaths.resultsDir, `${taskId}.md`);
         const run = (async () => {
           try {
             const receipt = await readReceiptWithRetry(receiptFile, 5, 50);
+            let hasReport = false;
+            try {
+              await fsp.access(reportFile);
+              hasReport = true;
+            } catch {
+              hasReport = false;
+            }
             if (settled || timedOut || Object.hasOwn(results, taskId)) return;
             results[taskId] = receipt;
+            if (hasReport) {
+              reportFiles[taskId] = reportFile;
+            }
             const completed = Object.keys(results).length;
             emitEvent(onReceipt, {
               event: 'task_receipt',
@@ -979,6 +1373,7 @@ export async function watchBatch({
               completed,
               total,
               receipt_path: receiptFile,
+              ...(hasReport ? { report_path: reportFile } : {}),
             });
 
             if (completed >= total) {
@@ -988,6 +1383,7 @@ export async function watchBatch({
                 total,
                 completed,
                 ...partialMeta,
+                ...reportMeta(),
                 results,
               });
             }
@@ -1178,6 +1574,7 @@ export async function watchBatch({
             completed: Object.keys(results).length,
             missing,
             ...partialMeta,
+            ...reportMeta(),
             refusals: activeRefusals,
             results,
           });
@@ -1204,6 +1601,7 @@ export async function watchBatch({
           completed: Object.keys(results).length,
           missing_task_ids: missingTaskIds,
           ...partialMeta,
+          ...reportMeta(),
           results,
         };
 

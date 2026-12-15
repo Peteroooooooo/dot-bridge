@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   parseCookieInput,
+  mergeSetCookies,
   decodeJwtPayload,
   loadAuthStore,
   listAccounts,
@@ -15,6 +16,7 @@ import {
   useAccount,
   removeAccount,
   getAuthStatus,
+  refreshSession,
 } from '../src/auth.mjs';
 import {
   selectAccountsForTasks,
@@ -31,6 +33,7 @@ import {
   waitForTask,
   validateDisjointWriteScopes,
   dispatchBatch,
+  retryBatch,
   watchBatch,
   TERMINAL_RE,
   REFUSAL_RE,
@@ -1727,6 +1730,349 @@ describe('hardening regressions (auth identity/race, partial manifest, CLI flags
     } finally {
       clearCooldown();
       await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('merges Set-Cookie rotations, deletes expired cookies, and supports combined --file + --cookie-file addAccount', async () => {
+    const merged = mergeSetCookies('a=1; __Secure-next-auth.session-token=old_tok; drop=yes', [
+      '__Secure-next-auth.session-token=new_tok; Path=/; HttpOnly; Secure',
+      'drop=bye; Max-Age=0; Path=/',
+      'cf_clearance=fresh_cf; Path=/',
+    ]);
+    assert.equal(
+      merged,
+      'a=1; __Secure-next-auth.session-token=new_tok; cf_clearance=fresh_cf',
+    );
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-cookie-refresh-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    const sessionFile = path.join(tmpDir, 'session.json');
+    const cookieFile = path.join(tmpDir, 'cookies.json');
+    try {
+      const oldToken = makeFutureJwt('acct-rot-1', 'rot@example.com');
+      const newToken = makeFutureJwt('acct-rot-1', 'rot@example.com');
+      await fsp.writeFile(sessionFile, JSON.stringify({ accessToken: oldToken }), 'utf8');
+      await fsp.writeFile(
+        cookieFile,
+        JSON.stringify([
+          { name: '__Secure-next-auth.session-token', value: 'sess_v1' },
+          { name: '_account', value: 'acct-rot-1' },
+        ]),
+        'utf8',
+      );
+
+      const added = await addAccount(
+        { name: 'rot', file: sessionFile, cookieFile, roomId: 'room-rot' },
+        { authFile },
+      );
+      assert.equal(added.hasAccessToken, true);
+      assert.equal(added.hasCookies, true);
+      assert.equal(added.roomId, 'room-rot');
+
+      const refreshed = await refreshSession('rot', {
+        authFile,
+        fetchFn: async () => ({
+          ok: true,
+          status: 200,
+          headers: {
+            getSetCookie: () => [
+              '__Secure-next-auth.session-token=sess_v2; Path=/; HttpOnly; Secure',
+            ],
+          },
+          json: async () => ({ accessToken: newToken, account: { id: 'acct-rot-1' } }),
+        }),
+      });
+      assert.equal(refreshed.accessToken, newToken);
+      assert.ok(refreshed.cookies.includes('__Secure-next-auth.session-token=sess_v2'));
+
+      const persisted = loadAuthStore({ authFile });
+      assert.ok(
+        persisted.accounts.rot.cookies.includes('__Secure-next-auth.session-token=sess_v2'),
+      );
+      assert.ok(persisted.accounts.rot.cookies.includes('_account=acct-rot-1'));
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('file-bus (shared.md, bidirectional report_file, retry-batch)', () => {
+  it('writes shared.md from shared_context + --shared-file, wires report_file, and surfaces report_files on watchBatch', async () => {
+    clearCooldown();
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-filebus-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    const externalShared = path.join(tmpDir, 'global-rules.md');
+    const specFile = path.join(tmpDir, 'spec.json');
+    try {
+      await addAccount(
+        { name: 'acc1', token: makeFutureJwt('acct-fb1'), roomId: 'room-fb1', maxConcurrency: 5 },
+        { authFile },
+      );
+      await fsp.writeFile(externalShared, '# Global Rules\n- Keep zero dependencies.\n', 'utf8');
+      const spec = {
+        batch_id: 'fb-01',
+        shared_context: 'All modules must export ESM named functions.',
+        tasks: [
+          { task_id: 'T01', title: 'Audit A', goal: 'Audit A', write_scope: [] },
+          { task_id: 'T02', title: 'Audit B', goal: 'Audit B', write_scope: [] },
+        ],
+      };
+      await fsp.writeFile(specFile, JSON.stringify(spec), 'utf8');
+
+      // CLI dry-run with --shared-file
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [
+          CLI_PATH,
+          'dispatch-batch',
+          '--spec',
+          specFile,
+          '--cwd',
+          tmpDir,
+          '--shared-file',
+          externalShared,
+          '--dry-run',
+        ],
+        { env: { ...process.env, DOT_BRIDGE_AUTH_FILE: authFile } },
+      );
+      const drySummary = JSON.parse(stdout);
+      assert.equal(drySummary.ok, true);
+      assert.ok(drySummary.shared_file);
+
+      const sharedText = await fsp.readFile(drySummary.shared_file, 'utf8');
+      assert.match(sharedText, /Keep zero dependencies/);
+      assert.match(sharedText, /All modules must export ESM named functions/);
+
+      const prompt = drySummary.dispatches[0].prompt;
+      assert.ok(prompt.includes(`Shared Context: "${drySummary.shared_file}"`));
+      assert.match(prompt, /report_file=".*T01\.md"/);
+      assert.match(prompt, /report_file=".*T02\.md"/);
+
+      const { tasksDir, resultsDir } = getBatchPaths(tmpDir, 'fb-01');
+      const t01Contract = await fsp.readFile(path.join(tasksDir, 'T01.md'), 'utf8');
+      assert.ok(t01Contract.includes(drySummary.shared_file));
+      assert.ok(t01Contract.includes(path.join(resultsDir, 'T01.md')));
+
+      // Real dispatch + write receipts + T01.md report
+      await dispatchBatch({
+        spec,
+        cwd: tmpDir,
+        sharedFile: externalShared,
+        authFile,
+        sendFn: async () => ({ id: 'msg-fb-1', created_at: new Date().toISOString() }),
+      });
+
+      await fsp.writeFile(path.join(resultsDir, 'T01.md'), '# Detailed Audit A\nAll clear.\n', 'utf8');
+      await fsp.writeFile(
+        path.join(resultsDir, 'T01.json'),
+        JSON.stringify({
+          task_id: 'T01',
+          status: 'COMPLETED',
+          files_changed: [],
+          verification: { exit_code: 0 },
+          summary: 'See T01.md',
+        }),
+        'utf8',
+      );
+      await fsp.writeFile(
+        path.join(resultsDir, 'T02.json'),
+        JSON.stringify({
+          task_id: 'T02',
+          status: 'COMPLETED',
+          files_changed: [],
+          verification: { exit_code: 0 },
+          summary: 'Clean',
+        }),
+        'utf8',
+      );
+
+      const seenEvents = [];
+      const watched = await watchBatch({
+        batchId: 'fb-01',
+        cwd: tmpDir,
+        strict: true,
+        timeoutMs: 3000,
+        pollMs: 25,
+        onReceipt: (ev) => seenEvents.push(ev),
+      });
+
+      assert.equal(watched.event, 'batch_complete');
+      assert.equal(watched.review_required, true);
+      assert.equal(watched.report_files?.T01, path.join(resultsDir, 'T01.md'));
+      assert.equal(watched.report_files?.T02, undefined);
+      const t01Ev = seenEvents.find((e) => e.task_id === 'T01');
+      assert.equal(t01Ev?.report_path, path.join(resultsDir, 'T01.md'));
+    } finally {
+      clearCooldown();
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('retries only missing, failed, and unsent tasks while preserving completed ones and clearing stale receipts', async () => {
+    clearCooldown();
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'dot-bridge-retry-'));
+    const authFile = path.join(tmpDir, 'auth.json');
+    try {
+      await addAccount(
+        { name: 'acc1', token: makeFutureJwt('acct-rt1'), roomId: 'room-rt1', maxConcurrency: 1 },
+        { authFile },
+      );
+
+      // Wave 1 (T1) succeeds, wave 2 (T2) succeeds, wave 3 (T3) hits 429 -> partial manifest with unsent T3
+      let calls = 0;
+      const baseMs = Date.now() - 10000;
+      await assert.rejects(
+        () =>
+          dispatchBatch({
+            spec: {
+              batch_id: 'retry-01',
+              shared_context: 'Shared retry rule.',
+              tasks: [
+                { task_id: 'T1', goal: 'Done task', write_scope: ['src/t1.mjs'] },
+                { task_id: 'T2', goal: 'Blocked task', write_scope: ['src/t2.mjs'] },
+                { task_id: 'T3', goal: 'Unsent task', write_scope: ['src/t3.mjs'] },
+              ],
+            },
+            cwd: tmpDir,
+            authFile,
+            sendFn: async () => {
+              calls++;
+              if (calls === 3) {
+                const err = new Error('Rate limited');
+                err.status = 429;
+                err.code = 'RATE_LIMITED';
+                err.retryAfterMs = 60;
+                throw err;
+              }
+              return { id: `msg-${calls}`, created_at: new Date(baseMs + calls * 1000).toISOString() };
+            },
+          }),
+        { code: 'NO_HEALTHY_ACCOUNTS' },
+      );
+
+      await new Promise((r) => setTimeout(r, 80));
+      clearCooldown();
+      const { resultsDir, manifestFile } = getBatchPaths(tmpDir, 'retry-01');
+      // T1 completed, T2 blocked with a stale report, T3 unsent
+      await fsp.writeFile(
+        path.join(resultsDir, 'T1.json'),
+        JSON.stringify({
+          task_id: 'T1',
+          status: 'COMPLETED',
+          files_changed: ['src/t1.mjs'],
+          verification: { exit_code: 0 },
+          summary: 'T1 ok',
+        }),
+        'utf8',
+      );
+      await fsp.writeFile(
+        path.join(resultsDir, 'T2.json'),
+        JSON.stringify({ task_id: 'T2', status: 'BLOCKED', summary: 'old fail' }),
+        'utf8',
+      );
+      await fsp.writeFile(path.join(resultsDir, 'T2.md'), 'stale report', 'utf8');
+
+      // Dry-run retry must not delete T2.json or T2.md
+      const dryRetry = await retryBatch({
+        batchId: 'retry-01',
+        cwd: tmpDir,
+        dryRun: true,
+        authFile,
+      });
+      assert.deepEqual(dryRetry.retried_task_ids, ['T2', 'T3']);
+      assert.deepEqual(dryRetry.skipped_task_ids, ['T1']);
+      assert.ok(dryRetry.dispatches[0].prompt.includes('Shared Context:'));
+      await fsp.access(path.join(resultsDir, 'T2.json'));
+      await fsp.access(path.join(resultsDir, 'T2.md'));
+
+      // Real retry re-dispatches T2 & T3, clears stale T2 files, and heals partial manifest
+      const retryTs = new Date().toISOString();
+      const sentPrompts = [];
+      const realRetry = await retryBatch({
+        batchId: 'retry-01',
+        cwd: tmpDir,
+        authFile,
+        sendFn: async (_roomId, prompt) => {
+          sentPrompts.push(prompt);
+          return { id: `retry-msg-${sentPrompts.length}`, created_at: retryTs };
+        },
+      });
+      assert.deepEqual(realRetry.retried_task_ids, ['T2', 'T3']);
+      assert.deepEqual(realRetry.skipped_task_ids, ['T1']);
+      await assert.rejects(() => fsp.access(path.join(resultsDir, 'T2.json')), { code: 'ENOENT' });
+      await assert.rejects(() => fsp.access(path.join(resultsDir, 'T2.md')), { code: 'ENOENT' });
+
+      const updatedManifest = JSON.parse(await fsp.readFile(manifestFile, 'utf8'));
+      assert.equal(updatedManifest.partial, undefined);
+      assert.equal(updatedManifest.unsent_task_ids, undefined);
+      assert.deepEqual(
+        updatedManifest.tasks.map((t) => t.task_id),
+        ['T1', 'T2', 'T3'],
+      );
+      // Old T2 wave should have been superseded so old refusals cannot trip watchBatch
+      assert.equal(
+        updatedManifest.accounts.filter((a) => !a.retry && a.task_ids.includes('T2')).length,
+        0,
+      );
+
+      // Write fresh receipts for T2 & T3 -> strict watch passes cleanly
+      await fsp.writeFile(
+        path.join(resultsDir, 'T2.json'),
+        JSON.stringify({
+          task_id: 'T2',
+          status: 'COMPLETED',
+          files_changed: ['src/t2.mjs'],
+          verification: { exit_code: 0 },
+          summary: 'T2 ok',
+        }),
+        'utf8',
+      );
+      await fsp.writeFile(
+        path.join(resultsDir, 'T3.json'),
+        JSON.stringify({
+          task_id: 'T3',
+          status: 'COMPLETED',
+          files_changed: ['src/t3.mjs'],
+          verification: { exit_code: 0 },
+          summary: 'T3 ok',
+        }),
+        'utf8',
+      );
+
+      const watched = await watchBatch({
+        batchId: 'retry-01',
+        cwd: tmpDir,
+        strict: true,
+        timeoutMs: 2000,
+        pollMs: 25,
+      });
+      assert.equal(watched.event, 'batch_complete');
+      assert.equal(watched.review_required, true);
+      assert.equal(watched.completed, 3);
+
+      // Retrying again when all completed returns empty retried_task_ids
+      const noopRetry = await retryBatch({ batchId: 'retry-01', cwd: tmpDir, authFile });
+      assert.deepEqual(noopRetry.retried_task_ids, []);
+      assert.deepEqual(noopRetry.skipped_task_ids, ['T1', 'T2', 'T3']);
+    } finally {
+      clearCooldown();
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects --shared-file outside dispatch-batch and --tasks outside retry-batch', async () => {
+    for (const badArgs of [
+      [CLI_PATH, 'dots', '--shared-file', 'a.md'],
+      [CLI_PATH, 'watch-batch', '--batch', 'b1', '--tasks', 'T1'],
+    ]) {
+      let e = null;
+      try {
+        await execFileAsync(process.execPath, badArgs);
+      } catch (err) {
+        e = err;
+      }
+      assert.ok(e);
+      assert.equal(JSON.parse(e.stderr.trim()).code, 'INVALID_ARGS');
     }
   });
 });

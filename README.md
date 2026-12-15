@@ -19,9 +19,9 @@ Dot 只有一个聊天框。如果让 5～10 个子代理同时把大段代码�
 | 步骤 | 在哪做 | 干什么 | 解决什么问题 |
 | --- | --- | --- | --- |
 | 1. 划地盘 | 本地派单前 | 检查每个任务的 `write_scope`（允许改的文件/目录） | 只要路径重叠（含父子目录）直接拦下，防止并发改炸同一个文件 |
-| 2. 写任务单 | 本地硬盘 | 为每个任务单独生成 `.agent-bridge/batches/<批次>/tasks/<任务>.md` | 每个子代理只看自己的说明书，上下文干净不串台 |
-| 3. 纯透传喊开工 | Dot 聊天框 | 按账号自动分波（单波硬上限 `<= 6`），每波只发 **1 条**带传话筒外框的消息，强制 Dot 原样转给唯一 `Astra 6.3 Ultra` 主理人统筹或再拆下级子代理 | 聊天框不刷屏、不被 Dot 主对话框擅自改写/执行，请求极低频 |
-| 4. 写盘交差 | 本地硬盘 | 子代理先写 `.tmp` 再改名为 `results/<批次>/<任务>.json`，`watch-batch` 盯目录收齐（含拒派早停） | 避免读到半截文件，收齐自动退出；若 Dot 明确拒派立刻提前中止，不干等超时 |
+| 2. 写任务单 | 本地硬盘 | 自动生成可选公共背景 `.agent-bridge/batches/<批次>/shared.md` 与每任务独立契约 `tasks/<任务>.md` | 公共背景只写一份，每个子代理只看自己的说明书，上下文干净不串台 |
+| 3. 纯透传喊开工 | Dot 聊天框 | 按账号自动分波（单波硬上限 `<= 6`），每波只发 **1 条**极简路径指针 + 传话筒外框，强制 Dot 原样转给唯一 `Astra 6.3 Ultra` 主理人统筹或再拆下级子代理 | 聊天框不刷屏、不被 Dot 主对话框擅自改写/执行，请求极低频 |
+| 4. 双向写盘交差 & 单点重试 | 本地硬盘 | 子代理先写 `.tmp` 再改名为 `results/<批次>/<任务>.json`（长报告写 `results/<批次>/<任务>.md`），`watch-batch` 盯目录收齐（含拒派早停）；缺谁或谁失败直接 `retry-batch` 只补跑未完成任务 | 避免读到半截文件或长报告被聊天框压缩；局部失败不用整批重来 |
 
 ### 举个实在例子（10 个任务 + 2 个账号）
 1. 你把 10 个互不冲突的模块交给 `dot-bridge`。
@@ -112,11 +112,14 @@ $CLI dots --account default --limit 5
 两条命令完成派活和收口：
 
 ```bash
-# 派活（加 --dry-run 可先预览分波与分配不真发；单号任务超上限时自动按 <= 6 分波）
-$CLI dispatch-batch --spec ./batch-spec.json --cwd "/path/to/repo"
+# 派活（支持 --shared-file 注入公共背景 shared.md；加 --dry-run 可先预览分波与分配不真发；单号任务超上限时自动按 <= 6 分波）
+$CLI dispatch-batch --spec ./batch-spec.json --cwd "/path/to/repo" [--shared-file ./shared.md]
 
 # 盯住结果目录，全部写盘完成自动退出（加 --fallback-chat 支持拒派早停 batch_refused 及超时拉聊天记录排错）
 $CLI watch-batch --batch feat-01 --cwd "/path/to/repo" --timeout 600 --fallback-chat
+
+# 若个别任务超时/失败/未发送，只补跑未完成项（或用 --tasks T02 指定单点重跑），已完成的自动跳过
+$CLI retry-batch --batch feat-01 --cwd "/path/to/repo" [--tasks T02]
 ```
 
 - **默认监听**：收齐回执即返回 `batch_complete`（退出码 `0`），不代表每项任务都成功。
@@ -128,11 +131,12 @@ $CLI watch-batch --batch feat-01 --cwd "/path/to/repo" --timeout 600 --fallback-
 | 命令 | 作用 |
 | --- | --- |
 | `auth list` | 查看账号池脱敏状态（有效期、并发上限、是否冷却） |
-| `auth add / use / remove` | 导入并自动绑定 `room_id`、切换默认、删除账号 |
+| `auth add / use / remove / refresh` | 导入并自动绑定 `room_id`（支持 `--file` + `--cookie-file` 合并导入，刷新时自动持久化 `Set-Cookie` 轮换）、切换默认、删除账号 |
 | `dots --account <名>` | 列出该账号下的 Dot 及 `room_id` |
 | `send --room <id> --text <消息> [--model <档位>] [--raw]` | 默认套纯传话筒外框原样转交唯一 `Astra 6.3 Ultra` 主理人；加 `--raw` 直接发给 Dot 主对话框 |
-| `dispatch-batch --spec <文件> --cwd <目录>` | 校验写边界、生成任务单、按账号池自动分波（`<= 6`/波）经纯传话筒转交主理人批量派活 |
-| `watch-batch --batch <批次> --cwd <目录> [--strict]` | 默认收齐退出 `0`；严格校验失败（`batch_failed`）、拒派或超时退出 `1` |
+| `dispatch-batch --spec <文件> --cwd <目录> [--shared-file <md>]` | 校验写边界、生成 `shared.md` 与独立任务单、按账号池自动分波（`<= 6`/波）经纯传话筒转交主理人批量派活 |
+| `retry-batch --batch <批次> --cwd <目录> [--tasks <id1,id2>]` | 仅重派未完成/失败/未发送的子任务（跳过已完成项并清理旧回执），支持单点重试 |
+| `watch-batch --batch <批次> --cwd <目录> [--strict]` | 默认收齐退出 `0`（自动汇总伴随落盘的 `report_files`）；严格校验失败（`batch_failed`）、拒派或超时退出 `1` |
 | `npm test` | 运行本地全套单测 |
 
 ### 4. 接进 Claude Code 或其他 Agent

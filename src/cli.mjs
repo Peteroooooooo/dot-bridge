@@ -21,6 +21,7 @@ import {
   dispatchTask,
   waitForTask,
   dispatchBatch,
+  retryBatch,
   watchBatch,
   wrapRelayPrompt,
 } from './bridge.mjs';
@@ -29,7 +30,7 @@ const HELP_TEXT = `dot-bridge - Pure HTTP CLI and atomic file mailbox for ChatGP
 
 Usage:
   dot-bridge auth list
-  dot-bridge auth add --name <name> [--token <jwt> | --cookie-file <path> | --file <json>] [--account-id <id>] [--room <roomId>] [--max-concurrency <n>]
+  dot-bridge auth add --name <name> [--token <jwt>] [--cookie-file <path>] [--file <json>] [--account-id <id>] [--room <roomId>] [--max-concurrency <n>]
   dot-bridge auth use --name <name>
   dot-bridge auth remove --name <name>
   dot-bridge auth import <file> [--account <name>]
@@ -40,7 +41,8 @@ Usage:
   dot-bridge send --room <id> (--text <msg> | --text-file <path>) [--model <hint>] [--raw] [--account <name>] [--wait] [--timeout <sec>]
   dot-bridge dispatch --room <id> --worktree <dir> --task-file <path> [--task-id <id>] [--model <hint>] [--account <name>] [--wait] [--jsonl] [--timeout <sec>]
   dot-bridge wait --room <id> --worktree <dir> --task-id <id> --after <iso> [--account <name>] [--jsonl] [--timeout <sec>]
-  dot-bridge dispatch-batch [--spec <path-to-json>] [--cwd <dir>] [--accounts <a,b>] [--room <roomId>] [--dry-run]
+  dot-bridge dispatch-batch [--spec <path-to-json>] [--cwd <dir>] [--shared-file <path>] [--accounts <a,b>] [--room <roomId>] [--dry-run]
+  dot-bridge retry-batch --batch <batch_id> [--cwd <dir>] [--tasks <id1,id2>] [--accounts <a,b>] [--room <roomId>] [--dry-run]
   dot-bridge watch-batch --batch <batch_id> [--cwd <dir>] [--timeout <sec>] [--fallback-chat] [--strict]
   dot-bridge --help
 
@@ -62,7 +64,9 @@ Options:
   --worktree <dir>      Target git worktree containing .agent-bridge/
   --cwd <dir>           Working directory containing .agent-bridge/ (default: cwd)
   --spec <path>         Path to batch JSON spec (or pipe JSON via stdin)
-  --batch <id>          Batch ID to watch
+  --shared-file <path>  Optional shared batch context markdown file (copied to shared.md)
+  --batch <id>          Batch ID to watch or retry
+  --tasks <id1,id2>     Comma-separated task IDs for retry-batch (default: all missing/non-completed)
   --task-file <path>    Path to task markdown file
   --task-id <id>        Task identifier (default: derived from --task-file basename)
   --after <iso>         ISO-8601 timestamp lower bound for Dot replies
@@ -188,7 +192,7 @@ export function formatCompactJsonLine(obj, maxBytes = 290) {
   let line = JSON.stringify(copy);
   if (Buffer.byteLength(line, 'utf8') <= maxBytes) return line;
 
-  for (const field of ['preview', 'error', 'receipt_path']) {
+  for (const field of ['preview', 'error', 'report_path', 'receipt_path']) {
     if (typeof copy[field] !== 'string') continue;
     const overhead = Buffer.byteLength(JSON.stringify({ ...copy, [field]: '' }), 'utf8');
     let budget = maxBytes - overhead;
@@ -469,12 +473,43 @@ async function runDispatchBatch(flags) {
         .map((s) => s.trim())
         .filter(Boolean)
     : undefined;
+  const sharedFile = flags['shared-file'] ? path.resolve(requireFlag(flags, 'shared-file')) : undefined;
   const roomId = flags.room ? String(flags.room) : undefined;
   const dryRun = Boolean(flags['dry-run']);
 
   const summary = await dispatchBatch({
     spec,
     cwd,
+    sharedFile,
+    accounts,
+    roomId,
+    dryRun,
+  });
+  writeJson(summary);
+}
+
+async function runRetryBatch(flags) {
+  const batchId = requireFlag(flags, 'batch');
+  const cwd = flags.cwd ? path.resolve(flags.cwd) : process.cwd();
+  const taskIds = flags.tasks
+    ? String(flags.tasks)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : undefined;
+  const accounts = flags.accounts
+    ? String(flags.accounts)
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : undefined;
+  const roomId = flags.room ? String(flags.room) : undefined;
+  const dryRun = Boolean(flags['dry-run']);
+
+  const summary = await retryBatch({
+    batchId,
+    cwd,
+    taskIds,
     accounts,
     roomId,
     dryRun,
@@ -524,6 +559,14 @@ async function main() {
     throw createCliError('--raw requires send.', 'INVALID_ARGS');
   }
 
+  if (flags['shared-file'] !== undefined && command !== 'dispatch-batch') {
+    throw createCliError('--shared-file requires dispatch-batch.', 'INVALID_ARGS');
+  }
+
+  if (flags.tasks !== undefined && command !== 'retry-batch') {
+    throw createCliError('--tasks requires retry-batch.', 'INVALID_ARGS');
+  }
+
   switch (command) {
     case 'auth':
       await runAuth(rest, flags);
@@ -545,6 +588,9 @@ async function main() {
       break;
     case 'dispatch-batch':
       await runDispatchBatch(flags);
+      break;
+    case 'retry-batch':
+      await runRetryBatch(flags);
       break;
     case 'watch-batch':
       await runWatchBatch(flags);
