@@ -37,9 +37,10 @@ $CLI dots --limit 20 [--account <name>]
 
 若认证过期，让用户从浏览器重新保存 `https://chatgpt.com/api/auth/session` JSON 后执行 `auth add --name <name> --file <json>` 或 `auth import <file> [--account <name>]`。
 
-## 2. 批量并行派单流程（默认经 Dot 纯传话筒转交 Astra 6.3 Ultra 主理人）
+## 2. 批量并行派单流程（文件总线 + Dot 直拉子代理）
 
-`send`、`dispatch`、`dispatch-batch` 默认全部套用「纯传话筒」外框：强制 Dot 主对话框不调用工具、不改写/缩短正文，原封不动转给房间里唯一的 **`Astra 6.3 Ultra` 主理人**，由主理人亲自执行或继续并发拉起下级子代理（仅 `send --raw` 会绕过外框直发给 Dot 主对话框）。
+- `dispatch`、`dispatch-batch`、`retry-batch` 采用**文件总线直拉模式**：任务细节全部落在本地硬盘（`shared.md` + `tasks/<task_id>.md`），发给 Dot 主对话框的只是极简路径表；禁止 Dot 自己调用工具或读文件，直接 1 对 1 并发拉起对应数量的 **`Astra 6.3 Ultra`** 子代理各自读盘执行、写盘交差，省去主理人中转延迟与 token。
+- `send`（无本地任务单的纯聊天单句问答）默认仍套用纯传话筒外框转给房间内唯一的 `Astra 6.3 Ultra` 主理人（加 `--raw` 可直发 Dot 主对话框）。
 
 当有多个写边界互不重叠的独立子任务需要并行交给 Astra（默认 `Astra 6.3 Ultra`）时，使用 `dispatch-batch` + `watch-batch`：
 

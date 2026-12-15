@@ -217,15 +217,19 @@ export function buildDispatchPrompt({
   const derived = worktree && taskId ? getBridgePaths(worktree, taskId) : null;
   const absTaskFile = path.resolve(taskFile || derived?.taskFile || '');
   const absReceiptFile = path.resolve(receiptFile || derived?.receiptFile || '');
-  const inner = [
-    `[Task Dispatch: ${taskId}]`,
-    `你是本房间的唯一 **${model}** 主理人，请接手以下任务（是否需要再拆下级子代理由你全权决定）：`,
-    `请读取任务单 ${absTaskFile}（task_id: ${taskId}），严格在其写边界与验证预算内执行。`,
-    '执行边界：代码实况高于规划，最小内聚改动（不做无关重构/格式化/私自加依赖，只在外部边界校验，不吞错）；若必须越界、改锁定接口/依赖或核心前提为假，立即停机并给出 file:line 事实与最小建议，范围外问题只记入 Deferred；交付前必须跑通真实命令，不弱化断言或删测试凑通过。',
-    `完成后请原子写入 JSON 回执（先写 .tmp 再 rename）到 ${absReceiptFile}（status 取 COMPLETED|LOCAL_FIX_COMPLETED|PLAN_DEVIATION|BLOCKED）。`,
-    `最后在回复末尾输出终态标记：RECEIPT_WRITTEN:${taskId}（若遇偏离/阻塞/需澄清，则输出 PLAN_DEVIATION:${taskId} / BLOCKED:${taskId} / NEEDS_CLARIFICATION:${taskId}）。`,
+  return [
+    `[DIRECT SPAWN -> 1 x ${model} Subagent | Task: ${taskId}]`,
+    '你（Dot 主对话框）只做发令枪，禁止自己调用任何文件/终端/搜索/代码工具，禁止自己读文件、分析或执行任务。',
+    `请立刻拉起 1 个独立的 **${model}** 子代理，并把下方任务单与回执路径原样交给它，由它直接读盘执行并写盘交差：`,
+    `- ${taskId}: task_file="${absTaskFile}" | receipt_file="${absReceiptFile}"`,
+    '',
+    '给子代理的执行要求（原样透传）：',
+    '1. 读取本地 task_file，严格在其写边界与验证预算内执行；代码实况高于规划，最小内聚改动（不做无关重构/格式化/私自加依赖，只在外部边界校验，不吞错）；若必须越界、改锁定接口/依赖或核心前提为假，立即停机并报告 `PLAN_DEVIATION`/`BLOCKED`（附 `file:line` 事实与最小建议），范围外问题只记入 `Deferred`；交付前必须跑通真实命令，不弱化断言或删测试凑通过。',
+    `2. 完成后以原子方式（先写 .tmp 再 rename）将 JSON 回执写入 ${absReceiptFile}（status 取 COMPLETED|LOCAL_FIX_COMPLETED|PLAN_DEVIATION|BLOCKED）。`,
+    `3. 完成后输出终态标记：RECEIPT_WRITTEN:${taskId}（若偏离/阻塞/需澄清，输出 PLAN_DEVIATION:${taskId} / BLOCKED:${taskId} / NEEDS_CLARIFICATION:${taskId}）。`,
+    '',
+    '派发完成后主对话框只需回复简短 `ACK`，不要复述任务内容。',
   ].join('\n');
-  return wrapRelayPrompt(inner, { modelHint: model });
 }
 
 function normalizeScopePath(rawPath, { cwd, caseInsensitive } = {}) {
@@ -410,23 +414,26 @@ export function buildBatchDispatchPrompt({
   waveCount,
 }) {
   const model = resolveModelHint(modelHint);
-  const isSingle = tasks.length === 1;
+  const count = tasks.length;
   const waveTag =
     Number.isInteger(waveIndex) && Number.isInteger(waveCount) && waveCount > 1
       ? ` | Wave ${waveIndex}/${waveCount}`
       : '';
   const lines = [
-    `[Batch Dispatch: ${batchId}${waveTag}]`,
-    isSingle
-      ? `你是本房间的唯一 **${model}** 主理人。请亲自执行下方单任务（无需再拆下级子代理）：`
-      : `你是本房间的唯一 **${model}** 主理人。请接手本批次，由你统筹并并发派发 ${tasks.length} 个下级子代理（每个 task_id 对应 1 个）执行：`,
+    `[DIRECT SPAWN -> ${count} x ${model} Subagents | Batch: ${batchId}${waveTag}]`,
+    '你（Dot 主对话框）只做发令枪，严格遵守：',
+    '1. 禁止自己调用任何文件/终端/搜索/代码工具，禁止自己读任务单或代做任何任务。',
+    count === 1
+      ? `2. 立刻拉起 1 个独立的 **${model}** 子代理，把下方文件路径原样交给它执行。`
+      : `2. 立刻并发拉起 ${count} 个独立的 **${model}** 子代理（严格 1 个 task_id 对应 1 个子代理，禁止合并任务或降级模型），只把各自对应的文件路径交给对应子代理。`,
+    '3. 派发完成后主对话框只回复一句简短 `ACK`（例如 `ACK，已并发派发 N 个子代理`），不要在聊天框倾倒长报告或 diff。',
     '',
-    isSingle ? 'Rules:' : 'Rules for EVERY task / subagent:',
+    'Rules to pass to EVERY subagent:',
     sharedFile
-      ? '1. Read the shared context file first, then read the local task contract file at the exact absolute path listed below.'
-      : '1. Read the local task contract file at the exact absolute path listed below.',
+      ? '1. Read the shared context file first, then read your assigned local task_file at the exact absolute path below.'
+      : '1. Read your assigned local task_file at the exact absolute path below.',
     '2. Execute strictly within its declared `write_scope` (do not touch files outside write_scope).',
-    '3. Atomically write its JSON receipt (write `<receipt_path>.tmp` then rename to `<receipt_path>`) with fields: `task_id`, `status`, `files_changed`, `verification`, `summary` (if producing a long Markdown report, write it atomically to `report_file` instead of chat).',
+    '3. Atomically write your JSON receipt (write `<receipt_file>.tmp` then rename to `<receipt_file>`) with fields: `task_id`, `status`, `files_changed`, `verification`, `summary` (if producing a long Markdown report, write it atomically to `report_file` instead of chat).',
     ...ASTRA_EXECUTION_RULES,
   ];
 
@@ -434,7 +441,7 @@ export function buildBatchDispatchPrompt({
     lines.push('', `Shared Context: "${sharedFile}"`);
   }
 
-  lines.push('', 'Tasks:');
+  lines.push('', 'Tasks (1 subagent per line):');
 
   for (const t of tasks) {
     const reportPart = t.report_file ? ` | report_file="${t.report_file}"` : '';
@@ -443,12 +450,7 @@ export function buildBatchDispatchPrompt({
     );
   }
 
-  lines.push(
-    '',
-    'Output rule: Do NOT dump long results or diffs in chat. Once started or finished, reply only with a brief `ACK` or 1-line status.',
-  );
-
-  return wrapRelayPrompt(lines.join('\n'), { modelHint: model });
+  return lines.join('\n');
 }
 
 async function writeFileAtomic(filePath, content) {

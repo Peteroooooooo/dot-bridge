@@ -469,9 +469,11 @@ describe('dispatch-batch --dry-run', () => {
       assert.equal(summary.dispatches.length, 1);
 
       const prompt = summary.dispatches[0].prompt;
-      assert.ok(prompt.includes('[RELAY ONLY -> Astra 6.3 Ultra 主理人]'), 'prompt must wrap with relay header');
-      assert.ok(prompt.includes('<<<FORWARD_VERBATIM>>>'), 'prompt must include verbatim start marker');
-      assert.ok(prompt.includes('<<<END_FORWARD_VERBATIM>>>'), 'prompt must include verbatim end marker');
+      assert.ok(
+        prompt.includes('[DIRECT SPAWN -> 2 x Astra 6.3 Ultra Subagents | Batch: batch-dry-01]'),
+        'prompt must use direct-spawn header without lead middleman',
+      );
+      assert.ok(!prompt.includes('主理人'), 'batch prompt should not route through a lead middleman');
       assert.ok(prompt.includes('Astra 6.3 Ultra'), 'prompt must reference Astra 6.3 Ultra');
       assert.ok(prompt.includes('mod-a'), 'prompt must list mod-a');
       assert.ok(prompt.includes('mod-b'), 'prompt must list mod-b');
@@ -739,7 +741,7 @@ describe('wrapRelayPrompt & buildDispatchPrompt', () => {
     assert.ok(custom.includes('[RELAY ONLY -> Astra 6.3 max 主理人]'));
   });
 
-  it('includes taskId, taskFile, receiptFile, relay envelope, and RECEIPT_WRITTEN marker', () => {
+  it('includes taskId, taskFile, receiptFile, direct-spawn header, and RECEIPT_WRITTEN marker', () => {
     const worktree = path.resolve(os.tmpdir(), 'dot-bridge-wt');
     const taskId = 'feat-auth-01';
     const taskFile = path.join(worktree, '.agent-bridge', 'tasks', `${taskId}.md`);
@@ -747,7 +749,11 @@ describe('wrapRelayPrompt & buildDispatchPrompt', () => {
 
     const prompt = buildDispatchPrompt({ taskId, taskFile, receiptFile, worktree });
 
-    assert.ok(prompt.includes('[RELAY ONLY -> Astra 6.3 Ultra 主理人]'), 'prompt should use relay wrapper');
+    assert.ok(
+      prompt.includes('[DIRECT SPAWN -> 1 x Astra 6.3 Ultra Subagent | Task: feat-auth-01]'),
+      'prompt should use direct-spawn header',
+    );
+    assert.ok(!prompt.includes('主理人'), 'dispatch prompt should not route through lead middleman');
     assert.ok(prompt.includes(taskId), 'prompt should include taskId');
     assert.ok(prompt.includes(path.resolve(taskFile)), 'prompt should include taskFile');
     assert.ok(prompt.includes(path.resolve(receiptFile)), 'prompt should include receiptFile');
@@ -758,14 +764,14 @@ describe('wrapRelayPrompt & buildDispatchPrompt', () => {
     assert.match(prompt, TERMINAL_RE);
   });
 
-  it('wraps single-task and multi-task batch prompts for the lead subagent without telling Dot to execute directly', () => {
+  it('builds direct-spawn single-task and multi-task batch prompts without lead middleman', () => {
     const single = buildBatchDispatchPrompt({
       batchId: 'b-single',
       tasks: [{ task_id: 'T1', task_file: '/tmp/T1.md', receipt_file: '/tmp/T1.json' }],
     });
-    assert.ok(single.includes('[RELAY ONLY -> Astra 6.3 Ultra 主理人]'));
-    assert.ok(single.includes('亲自执行下方单任务'));
-    assert.ok(!single.includes('do NOT spawn a subagent for a 1-task batch'));
+    assert.ok(single.includes('[DIRECT SPAWN -> 1 x Astra 6.3 Ultra Subagents | Batch: b-single]'));
+    assert.ok(single.includes('立刻拉起 1 个独立的 **Astra 6.3 Ultra** 子代理'));
+    assert.ok(!single.includes('主理人'));
 
     const multi = buildBatchDispatchPrompt({
       batchId: 'b-multi',
@@ -775,8 +781,9 @@ describe('wrapRelayPrompt & buildDispatchPrompt', () => {
         { task_id: 'T2', task_file: '/tmp/T2.md', receipt_file: '/tmp/T2.json' },
       ],
     });
-    assert.ok(multi.includes('[RELAY ONLY -> Astra 6.3 high 主理人]'));
-    assert.ok(multi.includes('统筹并并发派发 2 个下级子代理'));
+    assert.ok(multi.includes('[DIRECT SPAWN -> 2 x Astra 6.3 high Subagents | Batch: b-multi]'));
+    assert.ok(multi.includes('立刻并发拉起 2 个独立的 **Astra 6.3 high** 子代理'));
+    assert.ok(!multi.includes('主理人'));
   });
 });
 
