@@ -39,19 +39,19 @@ $CLI dots --limit 20 [--account <name>]
 
 ## 2. 批量并行派单流程（文件总线 + Dot 直拉子代理）
 
-- `dispatch`、`dispatch-batch`、`retry-batch` 采用**文件总线直拉模式**：任务细节全部落在本地硬盘（`shared.md` + `tasks/<task_id>.md`），发给 Dot 主对话框的只是极简路径表；禁止 Dot 自己调用工具或读文件，直接 1 对 1 并发拉起对应数量的 **`Astra 6.3 Ultra`** 子代理各自读盘执行、写盘交差，省去主理人中转延迟与 token。
-- `send`（无本地任务单的纯聊天单句问答）默认仍套用纯传话筒外框转给房间内唯一的 `Astra 6.3 Ultra` 主理人（加 `--raw` 可直发 Dot 主对话框）。
+- `dispatch`、`dispatch-batch`、`retry-batch` 采用**文件总线直拉模式**：任务细节全部落在本地硬盘（`shared.md` + `tasks/<task_id>.md`），发给 Dot 主对话框的只是极简路径表；禁止 Dot 自己调用工具或读文件，直接 1 对 1 并发拉起对应数量的 **`Astra 6.2 Ultra`** 子代理各自读盘执行、写盘交差，省去主理人中转延迟与 token。
+- `send`（无本地任务单的纯聊天单句问答）默认仍套用纯传话筒外框转给房间内唯一的 `Astra 6.2 Ultra` 主理人（加 `--raw` 可直发 Dot 主对话框）。
 
-当有多个写边界互不重叠的独立子任务需要并行交给 Astra（默认 `Astra 6.3 Ultra`）时，使用 `dispatch-batch` + `watch-batch`：
+当有多个写边界互不重叠的独立子任务需要并行交给 Astra（默认 `Astra 6.2 Ultra`）时，使用 `dispatch-batch` + `watch-batch`：
 
 ### Step 1：准备 Batch Spec JSON
 
-构造 spec（确保每个任务的 `write_scope` 严格互斥，`dispatch-batch` 会自动做路径与父子目录重叠校验，冲突即报 `WRITE_SCOPE_CONFLICT`）。`model_hint` 默认 `"Astra 6.3 Ultra"`，也可按任务难度覆盖为其他档位（如 `"Astra 6.3 high"`、`"Astra 6.3 max"`）：
+构造 spec（确保每个任务的 `write_scope` 严格互斥，`dispatch-batch` 会自动做路径与父子目录重叠校验，冲突即报 `WRITE_SCOPE_CONFLICT`）。`model_hint` 默认 `"Astra 6.2 Ultra"`，也可按任务难度覆盖为其他档位（如 `"Astra 6.2 high"`、`"Astra 6.2 max"`）：
 
 ```json
 {
   "batch_id": "batch-01",
-  "model_hint": "Astra 6.3 Ultra",
+  "model_hint": "Astra 6.2 Ultra",
   "shared_context": "可选：所有子任务共享的项目背景、约束与验收口径（自动落盘为 shared.md）",
   "tasks": [
     {

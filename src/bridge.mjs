@@ -21,7 +21,7 @@ const RETRYABLE_FS_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOENT']);
 const RECEIPT_POLL_MS = 3000;
 const BATCH_WATCH_POLL_MS = 1000;
 const DEFAULT_CHAT_CHECK_INTERVAL_MS = 15000;
-export const DEFAULT_MODEL_HINT = 'Astra 6.3 Ultra';
+export const DEFAULT_MODEL_HINT = 'Astra 6.2 Ultra';
 const INVALID_TASK_ID_RE = /[<>:"/\\|?*\x00-\x1f]/;
 
 function isPositiveAckMessage(text) {

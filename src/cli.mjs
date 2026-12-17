@@ -59,7 +59,7 @@ Options:
   --limit <N>           Maximum items to fetch
   --text <msg>          Message text to send (wrapped in Astra Ultra relay by default)
   --text-file <path>    Read message text from UTF-8 file
-  --model <hint>        Target lead subagent model hint (default: "Astra 6.3 Ultra")
+  --model <hint>        Target lead subagent model hint (default: "Astra 6.2 Ultra")
   --raw                 On send, bypass relay wrapper and send raw text to Dot main chat
   --worktree <dir>      Target git worktree containing .agent-bridge/
   --cwd <dir>           Working directory containing .agent-bridge/ (default: cwd)
